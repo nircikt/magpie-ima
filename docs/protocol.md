@@ -1,0 +1,106 @@
+# 协议笔记
+
+ima 没有公开 API 文档，这份文件记录的是**本仓库实现所依据的实测事实**，以及怎么复现。
+所有命令都是只读探测，不需要账号。
+
+## 端点
+
+| 用途 | 路径 | 备注 |
+|---|---|---|
+| 换 token | `POST /auth_login/refresh` | 站点根，不在 `/cgi-bin` 下；refresh_token 每次轮换 |
+| 扫码换 token | `POST /cgi-bin/auth_login/login` | `{client_info, account_type:2, code, auth_appid}` |
+| 模型目录 | `POST /cgi-bin/model_manage/get_models` | body `{}` 免费目录 / `{"scene":1}` Copilot 目录 |
+| 开会话 | `POST /cgi-bin/session_logic/init_session` | `session_id` 在**信封顶层**，不在 `data` 里 |
+| 问答（SSE） | `POST /cgi-bin/assistant/qa` | 一次只收一个 `question` 字符串 |
+| 算力余额 | `POST /cgi-bin/token_manager/get_balance` | 数字在**信封顶层** |
+| 收入/支出流水 | `POST /cgi-bin/token_manager/get_history` | `{tab:2, page_size:n}` |
+| 活动日历 | `POST /cgi-bin/daily_login_activity/get_activity_info` | 每天一行，带 `status` / `button` / `reward` |
+| 领取 | `POST /cgi-bin/daily_login_activity/check_in` | 官方客户端之外调用会被拒（见下） |
+
+## 请求头
+
+```
+x-ima-cookie: PLATFORM=H5; CLIENT-TYPE=…; WEB-VERSION=…; IMA-GUID=guid-<qimei>;
+              IMA-Q36=<qimei>; IMA-IUA=<QUA 或浏览器 UA>; IMA-UID=…;
+              IMA-TOKEN=…; IMA-REFRESH-TOKEN=…; UID-TYPE=…; TOKEN-TYPE=…
+x-ima-bkn:    djb2(IMA-TOKEN) & 0x7fffffff        ← 每次现算
+from_browser_ima: 1
+user-agent:   okhttp/4.12.0                        ← ima 客户端自己的 UA
+```
+
+空字段不要出现：ima 对空字段比缺字段更敏感。粘贴来的原始 cookie 要整段留着，
+只替换 `IMA-TOKEN` / `IMA-REFRESH-TOKEN`，否则会丢掉插件不认识的字段。
+
+## 错误码
+
+| code | 含义 | 处理 |
+|---|---|---|
+| 0 | 成功 | — |
+| 41 | 登录过期 | 续期；续不动就报 `expired` |
+| 600001 | 会话被拒（也包括「服务繁忙」） | 同上，另外检查 cookie 是不是浏览器存储重建的那份 |
+| 5 / 51 | 会话失效 | 换新 session 重试一次 |
+| 3 | 短时间连问太多 | 429，让调用方退避 |
+| 1411 | 该账号不能用这个模型 | 404 |
+| HTTP 403 | 客户端身份被拒（路由存在） | 不重试，如实说明 |
+
+## 活动与签到：路由存在性实测
+
+2026-12-07，无账号、四种 UA / CLIENT-TYPE 组合 × 三种 body（`{}`、`{reward_type:0}`、`{day:"…"}`）：
+
+```
+daily_login_activity/get_activity_info    → 200 {"code":41,"msg":"登录失败，请重新登录"}
+daily_login_activity/check_in             → 200 {"code":41,"msg":"登录失败，请重新登录"}
+daily_login_activity/claim_reward        → 404
+daily_login_activity/sign                 → 404
+daily_login_activity/list                 → 404
+```
+
+结论：`get_activity_info` 与 `check_in` 是真实路由（先过鉴权再谈别的），
+同前缀下乱猜的名字直接 404。所以插件的顺序是：先读日历与流水，再尝试领取。
+
+复现：
+
+```bash
+curl -sS -X POST https://ima.qq.com/cgi-bin/daily_login_activity/check_in \
+  -H 'content-type: application/json' -H 'user-agent: okhttp/4.12.0' \
+  -H 'from_browser_ima: 1' -H 'x-ima-cookie: PLATFORM=H5; CLIENT-TYPE=256021' \
+  -d '{}'
+# → {"code":41,"msg":"登录失败，请重新登录"}      （路由存在，先鉴权）
+
+curl -sS -X POST https://ima.qq.com/cgi-bin/daily_login_activity/sign -d '{}'
+# → 空 body + HTTP 404                            （名字不存在）
+```
+
+## 签到为什么先看流水
+
+`/cgi-bin/token_manager/get_history` 的每一行是一次真实入账（`title`、`amount`、`ts`）。
+每日福利在流水里的标题形如「每日登录福利」，`tab:2` 的第一页按时间倒序。
+
+所以签到的判定顺序是：
+
+1. 流水里今天已有福利 → `done`，金额取自流水（服务端的钱，不是我们领的）；
+2. 活动日历说今天可领 → 调 `check_in`；成功 `claimed`；
+3. 被 403 → `failed`，消息里写清「打开 ima 客户端点一次，插件会在流水里复核」；
+4. 日历说已过期/已领 → `ineligible` / `done`；
+5. 什么都读不到 → `failed`（可重试）。
+
+宁可报「没领到 + 原因」，也不猜一个「大概发了吧」。
+
+## SSE 事件
+
+| 事件 | 用途 |
+|---|---|
+| `MESSAGE` | 正文增量（`Text`） |
+| `THINKING` | 思考增量（`Message`，`Status:2` 结束） |
+| `STRUCTURED_BLOCK` | 新版把上面两种包在 `Data.text_message` / `Data.thinking_message` |
+| `COMPLETED` / `ERROR` | 业务码在 body 里（`Code`），0 是正常 |
+| `SUGGEST_QUESTION` | 猜你想问，丢掉 |
+| `HEARTBEAT` / `QA_START` / `SESSION_START` / `CLOSE` | 控制事件 |
+
+ima 不返回 token 用量，所以 OpenAI 的 `usage` 一律写 0。
+
+## 前端脚本里读到的活动接口族
+
+ima 网页版的 bundle 里有一组操作位接口（`query_res_slots`、`get_available_activities`、
+`get_activity_info`、`complete_activity`、`report_activity` 等），前缀由运行时配置下发，
+插件没有硬编码它们；这里记下来是为了说明「活动」这一块上游还在演进，抓到新前缀时可以再加。

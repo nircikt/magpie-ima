@@ -1,0 +1,9 @@
+{
+  "id": "magpie-ima-plus",
+  "name": "magpie-ima-plus",
+  "type": "code",
+  "status": "active",
+  "summary": "magpie / OpenCode 供应商插件：ima（腾讯 ima.copilot）的扫码登录、免费与 Copilot 模型目录、算力与活动面板、每日福利签到。",
+  "entry": "README.md",
+  "hindsightBank": "coding-agent::magpie-ima-plus"
+}

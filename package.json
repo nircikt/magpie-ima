@@ -1,0 +1,38 @@
+{
+  "name": "magpie-ima-plus",
+  "version": "1.0.0",
+  "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动面板、每日福利签到。",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "NOTICE.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/check.mjs",
+    "doctor": "node scripts/doctor.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "opencode",
+    "plugin",
+    "provider",
+    "ima",
+    "ima.copilot",
+    "tencent",
+    "deepseek"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

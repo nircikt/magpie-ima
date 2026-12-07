@@ -1,0 +1,9 @@
+{
+  "package": "magpie-ima-plus",
+  "name": "ima",
+  "providers": ["ima"],
+  "summary": {
+    "en": "ima (Tencent ima.copilot) for magpie: QR or local-client sign-in, free and Copilot model catalogs with 算力 multipliers, a balance and activity card, and daily-reward check-in.",
+    "zh": "把 ima（腾讯 ima.copilot）接进 magpie：扫码或本机客户端登录、免费与 Copilot 模型（带算力倍率）、算力与活动面板、每日福利签到。"
+  }
+}

@@ -1,0 +1,103 @@
+// src/constants.mjs —— 常量、端点、静态兜底目录
+//
+// 一份文件集中放「会随 ima 版本变的东西」：域名、客户端指纹、端点路径、
+// 兜底模型表。改版本只需要动这里。
+//
+// 环境变量（测试与自建网关用，正常使用不需要设）：
+//   MAGPIE_IMA_HOST   覆盖 https://ima.qq.com
+//   MAGPIE_IMA_CLIENT_TYPE  覆盖 CLIENT-TYPE 指纹
+
+export const PROVIDER = "ima"
+export const PROVIDER_NAME = "ima"
+export const SDK = "@ai-sdk/openai-compatible"
+
+const env = (key) => {
+  try {
+    return String(process.env[key] ?? "").trim()
+  } catch {
+    return ""
+  }
+}
+
+/** ima 的站点根。测试把它指向本地 mock。 */
+export const HOST = (env("MAGPIE_IMA_HOST") || env("IMA_HOST") || "https://ima.qq.com").replace(/\/+$/, "")
+export const BASE = HOST + "/cgi-bin"
+
+/** 端点表。全部相对 BASE，登录续期是唯一的站点根例外。 */
+export const EP = {
+  models: BASE + "/model_manage/get_models",
+  initSession: BASE + "/session_logic/init_session",
+  qa: BASE + "/assistant/qa",
+  balance: BASE + "/token_manager/get_balance",
+  history: BASE + "/token_manager/get_history",
+  activityInfo: BASE + "/daily_login_activity/get_activity_info",
+  checkIn: BASE + "/daily_login_activity/check_in",
+  login: BASE + "/auth_login/login",
+  refresh: HOST + "/auth_login/refresh",
+}
+
+/**
+ * 客户端指纹。
+ *
+ * CLIENT-TYPE 决定服务端拿哪一套模型目录回答：桌面客户端（256021）会带上
+ * Copilot 的算力目录，网页版只会给网页能用的那部分。插件默认用桌面文档
+ * 指纹取目录，失败时自动退回账号登录时自带的值（见 models.mjs）。
+ */
+export const CLIENT_TYPE = env("MAGPIE_IMA_CLIENT_TYPE") || "256021"
+export const CLIENT_TYPE_WEB = "256053"
+export const CLIENT_VERSION = "5.16.12"
+export const WEB_VERSION = "999.999.999"
+
+/** 桌面客户端的 QUA。账号没有自带 IUA 时用它。 */
+export const IMA_APP_VERSION = "2.6.15.5280"
+export const IMA_CHROMIUM_VERSION = "150.0.7871.5469"
+
+/** ima 自己要的 UA：Android 客户端的 okhttp。 */
+export const API_UA = "okhttp/4.12.0"
+export const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+
+/** 业务码。41/600001 = 登录问题；5/51 = 会话问题；3 = 限流忙；1411 = 模型不可用。 */
+export const AUTH_CODES = new Set([41, 600001])
+export const SESSION_CODES = new Set([5, 51])
+export const BUSY_CODE = 3
+export const NOT_ALLOWED_CODE = 1411
+
+/** 会话与目录的本地缓存参数。 */
+export const SESSION_TTL_MS = 30 * 60 * 1000
+export const SESSION_ROTATE_TURNS = 60
+export const SESSION_CARRY_TURNS = 4
+export const CATALOG_TTL_MS = 10 * 60 * 1000
+export const USAGE_TTL_MS = 60 * 1000
+export const ACTIVITY_TTL_MS = 5 * 60 * 1000
+export const REFRESH_LEAD_MS = 10 * 60 * 1000
+export const TOKEN_TTL_SECONDS = 7200
+
+/** 机器人：10000 = 知识库问答（免费），15 = Copilot（算力）。 */
+export const ROBOT = { KB: 10000, COPILOT: 15 }
+
+/** Copilot 模型 id 前缀，避免与免费目录同名模型撞车。 */
+export const COPILOT_PREFIX = "copilot/"
+
+/** 二维码页默认端口，被占就换随机端口。 */
+export const QR_PORT = Number(env("MAGPIE_IMA_QR_PORT")) || 4391
+
+export const ICON =
+  "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzBkMTExNyIvPjxjaXJjbGUgY3g9IjguNSIgY3k9IjE0LjgiIHI9IjMuNCIgZmlsbD0iIzRkZWU5ZSIvPjxjaXJjbGUgY3g9IjE1LjYiIGN5PSI5LjYiIHI9IjQuMiIgZmlsbD0iI2Q2ZTgwNyIvPjxjaXJjbGUgY3g9IjExLjYiIGN5PSIxMi4yIiByPSIyLjIiIGZpbGw9IiNmZmYiLz48L3N2Zz4="
+
+/**
+ * 未登录 / 目录拉取失败时的兜底表。
+ *
+ * [id, 显示名, model_type, model_id, thinking]
+ * 这些是免费知识库那一套；Copilot 目录按账号不同，登录后整份替换。
+ */
+export const STATIC_MODELS = [
+  ["deepseek-v4.1-flash", "DeepSeek-V4.1-Flash", 3, "official_3", false],
+  ["deepseek-v4.1-flash-think", "DeepSeek-V4.1-Flash Think", 1, "official_1", true],
+  ["hy3", "Hy3", 0, "official_0", false],
+  ["hy3-think", "Hy3 Think", 2, "official_2", true],
+  ["hy4-preview", "Hy4 preview", 1001, "official_1001", false],
+  ["hy4-preview-think", "Hy4 preview Think", 1002, "official_1002", true],
+  ["glm-5.3-flash", "GLM-5.3-Flash", 3000, "official_3000", false],
+  ["glm-5.3-flash-think", "GLM-5.3-Flash Think", 3001, "official_3001", true],
+]
