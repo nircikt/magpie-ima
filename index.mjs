@@ -23,9 +23,11 @@ import {
   COPILOT_PREFIX,
   HOST,
   ICON,
+  LEGACY_ALIASES,
   PROVIDER,
   PROVIDER_NAME,
   REFRESH_LEAD_MS,
+  ROBOT,
   SDK,
   SESSION_CARRY_TURNS,
   SESSION_ROTATE_TURNS,
@@ -94,7 +96,17 @@ function modelOf(account, id) {
   const clean = String(id ?? "").replace(new RegExp(`^${PROVIDER}/`), "")
   const catalog = catalogs.get(String(account?.uid || ""))
   const hit = catalog?.index?.get(clean) || staticModels().index.get(clean)
-  return hit || null
+  if (hit) return hit
+  // 老会话里选过的模型 id：目录改名后映射到现名，不 404
+  const alias = LEGACY_ALIASES[clean]
+  if (typeof alias === "string") {
+    return catalog?.index?.get(alias) || staticModels().index.get(alias) || null
+  }
+  if (Array.isArray(alias)) {
+    const [type, modelId, thinking] = alias
+    return { id: clean, name: clean, type, modelId, robot: ROBOT.KB, thinking: !!thinking, free: true, rate: null }
+  }
+  return null
 }
 
 export const ImaPlugin = async ({ client, magpie } = {}) => {

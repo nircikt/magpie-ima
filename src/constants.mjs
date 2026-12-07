@@ -63,6 +63,9 @@ export const SESSION_CODES = new Set([5, 51])
 export const BUSY_CODE = 3
 export const NOT_ALLOWED_CODE = 1411
 
+/** 服务端实测：GetHistoryReq.PageSize 上限 20，超过直接报错（code 51）。 */
+export const HISTORY_MAX_PAGE_SIZE = 20
+
 /** 会话与目录的本地缓存参数。 */
 export const SESSION_TTL_MS = 30 * 60 * 1000
 export const SESSION_ROTATE_TURNS = 60
@@ -84,6 +87,23 @@ export const QR_PORT = Number(env("MAGPIE_IMA_QR_PORT")) || 4391
 
 export const ICON =
   "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNiIgZmlsbD0iIzBkMTExNyIvPjxjaXJjbGUgY3g9IjguNSIgY3k9IjE0LjgiIHI9IjMuNCIgZmlsbD0iIzRkZWU5ZSIvPjxjaXJjbGUgY3g9IjE1LjYiIGN5PSI5LjYiIHI9IjQuMiIgZmlsbD0iI2Q2ZTgwNyIvPjxjaXJjbGUgY3g9IjExLjYiIGN5PSIxMi4yIiByPSIyLjIiIGZpbGw9IiNmZmYiLz48L3N2Zz4="
+
+/**
+ * 老版本目录里的模型 id → 现目录的等价物。
+ *
+ * ima 改过目录命名：`hy4-preview` 现在叫 `hy4`；`hy3` 在新目录里不再列出但
+ * 服务端仍然接受（实测 model_type 0 / official_0 正常回答）。老会话里选过的
+ * 模型 id 不能因为目录改名就 404，所以在这里映射。
+ *
+ *   字符串 → 现目录里的另一个 id
+ *   [type, model_id, thinking] → 服务端仍接受但目录不列的模型
+ */
+export const LEGACY_ALIASES = {
+  "hy4-preview": "hy4",
+  "hy4-preview-think": "hy4-think",
+  hy3: [0, "official_0", false],
+  "hy3-think": [2, "official_2", true],
+}
 
 /**
  * 未登录 / 目录拉取失败时的兜底表。

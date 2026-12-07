@@ -9,7 +9,7 @@
 
 import { USAGE_TTL_MS } from "./constants.mjs"
 import { beijingDay } from "./account.mjs"
-import { activityGrants, dailyGrants, readActivity, readBalance, readHistory, todayGrants } from "./activity.mjs"
+import { activityGrants, dailyGrants, isClaimed, readActivity, readBalance, readHistory, todayGrants } from "./activity.mjs"
 
 const cache = new Map() // uid -> { at, day, value }
 
@@ -64,15 +64,16 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
     }
 
     if (activity?.ok && activity.days.length) {
-      const claimable = activity.claimable.length
-      const claimed = activity.claimed.length
-      windows.push(
-        aside(
-          "签到日历",
-          `${claimed} 天已领${claimable > 0 ? ` · ${claimable} 天可领` : ""}`,
-          "天",
-        ),
-      )
+      // 真实日历（实测字段）：checkin_days = 已连签天数，today.button 直接是客户端会做的事
+      const parts = [`已签 ${fmt(activity.checkinDays)} 天`]
+      const today = activity.today
+      if (today) {
+        if (isClaimed(today)) parts.push(`今日已领${today.reward ? ` ${today.rewardText || "+" + fmt(today.reward) + " 算力"}` : ""}`)
+        else if (today.status === 3 || /签到|待领|可领|去领/.test(today.button)) parts.push(`今日可领${today.rewardText ? ` ${today.rewardText}` : ""}`)
+        else parts.push(`今日「${today.button || "待解锁"}」`)
+      }
+      if (activity.totalRewardPoints > 0) parts.push(`累计 ${fmt(activity.totalRewardPoints)} 算力`)
+      windows.push(aside("签到日历", parts.join(" · "), "天"))
     }
 
     value = {

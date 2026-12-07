@@ -14,7 +14,7 @@
 // ⚠ SDK 拒绝第三方领取时服务端回 HTTP 403（路由存在但不许外部客户端），
 //   这种情况下重试与换 body 都没用，如实说明并把「去客户端点一下」写进消息。
 
-import { ACTIVITY_TTL_MS } from "./constants.mjs"
+import { ACTIVITY_TTL_MS, HISTORY_MAX_PAGE_SIZE } from "./constants.mjs"
 import { ImaError, postJson } from "./http.mjs"
 import { beijingDay, beijingMidnight } from "./account.mjs"
 import { EP } from "./constants.mjs"
@@ -52,7 +52,18 @@ const looksLikeDayRow = (row) =>
 
 /** 从各种可能的外壳里挖出「每天一行」的数组。挖不到就返回空数组，不猜。 */
 export function pickDayRows(env) {
-  const candidates = [env?.activities, env?.days, env?.list, env?.data?.activities, env?.data?.days, env?.data?.list, env?.data]
+  // 真实信封（2026-12-07 实测）：{ checkin_days, total_reward_points, infos: […天] }
+  const candidates = [
+    env?.infos,
+    env?.activities,
+    env?.days,
+    env?.list,
+    env?.data?.infos,
+    env?.data?.activities,
+    env?.data?.days,
+    env?.data?.list,
+    env?.data,
+  ]
   for (const cand of candidates) {
     if (Array.isArray(cand) && cand.some(looksLikeDayRow)) return cand.filter(looksLikeDayRow)
   }
@@ -60,17 +71,32 @@ export function pickDayRows(env) {
   return []
 }
 
-/** 「已领」判据：button 文案优先，其次 status=4。 */
-export const isClaimed = (d) => /已领|已签/.test(String(d?.button ?? "")) || Number(d?.status) === 4
+/** "50算力" / "50" / 50 → 50；解析不了返回 0（不编数字）。 */
+export function rewardAmount(reward) {
+  if (typeof reward === "number") return Number.isFinite(reward) ? reward : 0
+  const m = String(reward ?? "").match(/(\d+(?:\.\d+)?)/)
+  return m ? Number(m[1]) : 0
+}
+
+/**
+ * 「已领」判据：button 文案里带「已领/已签」且不是「待解锁」。
+ * 真实日历（实测）：status 3 = 可领（button「签到」），status 4 = 待解锁/未到。
+ */
+export const isClaimed = (d) => {
+  const button = String(d?.button ?? "")
+  return /已领|已签/.test(button) && !/待|解锁/.test(button)
+}
 
 export function normalizeDayRow(row) {
+  // 真实行：{ button: "签到", reward: "50算力", status: 3, top: "今日" }
   const day = String(row?.date ?? row?.day ?? row?.top ?? row?.index ?? "").slice(0, 32)
   const button = String(row?.button ?? row?.Button ?? row?.action ?? "")
   return {
     day,
     status: num(row?.status ?? row?.state),
     button,
-    reward: num(row?.reward ?? row?.reward_amount ?? row?.token ?? row?.amount),
+    reward: rewardAmount(row?.reward),
+    rewardText: String(row?.reward ?? ""),
     raw: row,
   }
 }
@@ -89,10 +115,19 @@ export async function readActivity(account, { now = Date.now() } = {}) {
     value = {
       ok: true,
       days,
-      today: days.find((d) => d.day === today) || null,
-      // 「已领取」里也有「领取」两个字：先判已领，再判可领，否则同一天会被算两次
-      claimable: days.filter((d) => !isClaimed(d) && (/签到|待领|可领|去领/.test(d.button) || d.status === 3)),
+      // 信封顶层的两个汇总（实测字段名）
+      checkinDays: num(env?.checkin_days ?? env?.checkinDays),
+      totalRewardPoints: num(env?.total_reward_points ?? env?.totalRewardPoints),
+      today: days.find((d) => d.day === "今日") || days.find((d) => d.day === today) || null,
+      // 「已领取」里也有「领取」两个字：先判已领，再判可领；满签奖励那行
+      // button 是「连续7天签到解锁」，带「解锁」，不算可领
+      claimable: days.filter(
+        (d) =>
+          !isClaimed(d) &&
+          (d.status === 3 || /待领|可领|去领/.test(d.button) || (/签到/.test(d.button) && !/解锁/.test(d.button))),
+      ),
       claimed: days.filter(isClaimed),
+      raw: env,
     }
   } catch (e) {
     value = { ok: false, days: [], today: null, claimable: [], claimed: [], error: String(e?.message ?? e) }
@@ -106,8 +141,8 @@ export function clearActivityCache() {
 }
 
 /** 收入流水（tab=2）。第一页按时间倒序，够覆盖当天。 */
-export async function readHistory(account, { tab = 2, pageSize = 30, timeout = 15_000 } = {}) {
-  const env = await postJson(EP.history, { tab, page_size: pageSize }, account, { timeout })
+export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAGE_SIZE, timeout = 15_000 } = {}) {
+  const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout })
   const rows = env?.records ?? env?.data?.records ?? env?.list ?? env?.data?.list ?? []
   return Array.isArray(rows) ? rows : []
 }
@@ -131,19 +166,19 @@ export const activityGrants = (grants) => grants.filter((g) => /活动|任务|�
 /**
  * 尝试领取每日福利。
  *
- * body 形状官方没有公开，所以按「空 body → 带 reward_type → 带日期」三档试。
- * 403 = 服务端按客户端身份拒绝（路由存在但不许外部调），不再换 body 重试。
+ * 实测（2026-12-07，真实账号）：缺 reward_type / reward_type=0 会被 proto 层
+ * 拒掉（1005 TYPE_UNSPECIFIED），而**所有合法枚举值（1–20）一律 HTTP 403** ——
+ * 服务端只放官方客户端领。所以这里先打标准形状拿明确证据，被 403 时不再
+ * 换 body 瞎试，如实说明去客户端点。
  */
 export async function claimDaily(account, { now = Date.now() } = {}) {
   const day = beijingDay(now)
-  const bodies = [{}, { reward_type: 0 }, { day }]
+  const bodies = [{ reward_type: 3 }, {}, { reward_type: 0 }, { day }]
   const tried = []
   for (const body of bodies) {
     try {
       const env = await postJson(EP.checkIn, body, account, { timeout: 12_000 })
-      const credit = num(
-        env?.reward ?? env?.reward_amount ?? env?.token ?? env?.amount ?? env?.data?.reward ?? env?.data?.amount,
-      )
+      const credit = num(env?.reward ?? env?.reward_amount ?? env?.token ?? env?.amount ?? env?.data?.reward ?? env?.data?.amount)
       const msg = String(env?.msg ?? env?.Msg ?? "")
       return { ok: true, credit, message: msg, body, env }
     } catch (e) {
@@ -155,7 +190,7 @@ export async function claimDaily(account, { now = Date.now() } = {}) {
       if (e?.status === 404) {
         return { ok: false, missing: true, tried, message: String(e?.message ?? e) }
       }
-      // 其余业务码换一档 body 再试
+      // 1005（形状不对）等业务码换一档 body 再试
     }
   }
   return { ok: false, tried, message: tried[tried.length - 1]?.message || "领取失败" }
@@ -187,18 +222,15 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
   }
 
   const today = activity?.today
-  if (today && /已领|已签/.test(today.button)) {
+  if (today && isClaimed(today)) {
     return { outcome: "done", ...(today.reward > 0 ? { credit: today.reward } : {}), message: `今日福利已领取${today.reward ? `（+${today.reward} 算力）` : ""}` }
   }
   if (today && /过期|结束/.test(today.button)) {
     return { outcome: "ineligible", message: "今天的签到窗口已关闭" }
   }
-  if (activity?.ok && activity.claimable.length === 0 && activity.days.length > 0) {
-    return { outcome: "ineligible", message: "这个账号当前没有可领取的每日福利" }
-  }
 
   const reason = claim?.refused
-    ? "ima 只接受客户端领取（服务端回 403），打开 ima 客户端点一次「签到」即可，本插件会在流水里复核"
+    ? `ima 只允许官方客户端领取（服务端 403）${today?.reward ? `，日历显示今天可领 ${today.rewardText || today.reward + " 算力"}` : ""}；打开 ima 客户端点一次「签到」，本插件下次会在流水里复核到账`
     : (claimError || claim?.message || activity?.error || "读取不到签到状态")
   return { outcome: "failed", message: `签到未完成：${String(reason).slice(0, 180)}` }
 }
