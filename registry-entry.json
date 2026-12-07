@@ -1,5 +1,5 @@
 {
-  "package": "magpie-ima-plus",
+  "package": "magpie-ima",
   "name": "ima",
   "providers": ["ima"],
   "summary": {

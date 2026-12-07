@@ -1,5 +1,5 @@
 {
-  "name": "magpie-ima-plus",
+  "name": "magpie-ima",
   "version": "1.0.0",
   "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动面板、每日福利签到。",
   "type": "module",

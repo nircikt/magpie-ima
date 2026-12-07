@@ -1,4 +1,4 @@
-# magpie-ima-plus
+# magpie-ima
 
 **腾讯 ima（ima.copilot）接到 magpie：扫码登录、免费与 Copilot 模型、算力与活动面板、每日福利签到，一个插件全包。**
 
@@ -67,10 +67,10 @@
 
 ## 安装
 
-magpie → **插件 → 发现**，搜 `magpie-ima-plus`，点安装；或者命令行：
+magpie → **插件 → 发现**，搜 `magpie-ima`，点安装；或者命令行：
 
 ```bash
-magpie plugin add github:nircikt/magpie-ima-plus
+magpie plugin add github:nircikt/magpie-ima
 magpie plugin login ima
 ```
 
@@ -78,7 +78,7 @@ magpie plugin login ima
 
 ```bash
 magpie plugin list
-# magpie-ima-plus  on
+# magpie-ima  on
 #   ima (ima, N models)  signed in as ...
 ```
 
@@ -139,9 +139,9 @@ magpie plugin list
 ## 命令
 
 ```bash
-magpie plugin add github:nircikt/magpie-ima-plus   # 安装
+magpie plugin add github:nircikt/magpie-ima   # 安装
 magpie plugin login ima                            # 登录
-magpie plugin off magpie-ima-plus                  # 关掉
+magpie plugin off magpie-ima                  # 关掉
 npm test                                           # 本地假 ima 上跑九个钩子
 npm run check                                      # 发版前静态自检
 npm run doctor                                     # 体检

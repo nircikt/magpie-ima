@@ -1,4 +1,4 @@
-# magpie-ima-plus
+# magpie-ima
 
 **Tencent ima (ima.copilot) in magpie: QR sign-in, free and Copilot models, a 算力 / activity card, and daily-reward check-in — one plugin.**
 
@@ -57,7 +57,7 @@ check-in   read the ledger first, try to claim, then report what actually happen
 ## Install
 
 ```bash
-magpie plugin add github:nircikt/magpie-ima-plus
+magpie plugin add github:nircikt/magpie-ima
 magpie plugin login ima
 ```
 
