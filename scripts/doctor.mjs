@@ -11,6 +11,7 @@
 // 输出里永远不出现完整 token。
 
 import { homedir } from "node:os"
+import { connect } from "node:net"
 import { pathToFileURL } from "node:url"
 
 const { HOST, PROVIDER } = await import("../src/constants.mjs")
@@ -24,6 +25,31 @@ const mask = (s) => {
   const v = String(s ?? "")
   return v ? `${v.slice(0, 6)}…(${v.length})` : "(空)"
 }
+
+/** 探一个 TCP 端口：宿主给插件注入的代理死没死，比猜「token 过期」快得多。 */
+const probeTcp = (target, timeoutMs = 2500) =>
+  new Promise((resolve) => {
+    let host = ""
+    let port = 443
+    try {
+      const u = new URL(/^\w+:\/\//.test(target) ? target : `tcp://${target}`)
+      host = u.hostname
+      port = Number(u.port) || 443
+    } catch {
+      resolve({ ok: false, error: "地址解析失败" })
+      return
+    }
+    const sock = connect({ host, port })
+    const done = (ok, error) => {
+      try {
+        sock.destroy()
+      } catch {}
+      resolve({ ok, error })
+    }
+    sock.setTimeout(timeoutMs, () => done(false, `超时 ${timeoutMs}ms`))
+    sock.once("connect", () => done(true))
+    sock.once("error", (e) => done(false, e?.code || e?.message || "connect failed"))
+  })
 
 export async function main({ argv = [], write = (s) => process.stdout.write(s), exit = (n) => n } = {}) {
   const asJson = argv.includes("--json")
@@ -40,6 +66,24 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     report.steps.push({ name: "  ·", ok: null, detail })
     if (!asJson) write(`  · ${detail}\n`)
   }
+
+  // ⓪ 通路：magpie 会把 settings.json 的 proxy 注入成 HTTPS_PROXY 给每个插件进程，
+  //    代理一死，所有请求都是 ECONNREFUSED —— 这时卡片上的「已退出登录」是误判。
+  const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || ""
+  if (proxy) {
+    const p = await probeTcp(proxy)
+    add(
+      "代理",
+      p.ok ? true : null,
+      p.ok
+        ? `${proxy} 可连`
+        : `${proxy} 连不上（${p.error}）→ 宿主所有请求都发不出去，卡片上的「已退出登录」多半是假的：先把代理起回来，再重跑本命令`,
+    )
+  } else {
+    add("代理", null, "没有 HTTPS_PROXY / HTTP_PROXY，走直连")
+  }
+  const direct = await probeTcp(`${new URL(HOST).hostname}:443`)
+  add("直连 ima", direct.ok ? true : null, direct.ok ? `${new URL(HOST).hostname}:443 通` : `连不上（${direct.error}）`)
 
   // ① 本机有没有可用的登录态来源
   const candidates = localCandidates()

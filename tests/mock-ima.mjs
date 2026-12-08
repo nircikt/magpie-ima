@@ -50,6 +50,7 @@ export async function startMock(overrides = {}) {
       ["COMPLETED", { Code: 0 }],
     ],
     tokenLive: true,
+    refreshAuth: "ok", // ok | reject：refresh 端点会不会回业务码 41
     refreshCount: 0,
     calls: [],
     ...overrides,
@@ -111,6 +112,8 @@ export async function startMock(overrides = {}) {
 
       case "/auth_login/refresh": {
         state.refreshCount += 1
+        // refreshAuth: "ok"（默认）| "reject"（服务端明说这个 refresh_token 不行，业务码 41）
+        if (state.refreshAuth === "reject") return json(res, { code: 41, msg: "refresh_token 失效，请重新登录" })
         // 按旧 token 区分：并发续期时只该有一个真的换到新票
         const newToken = `tok-${state.refreshCount}`
         return json(res, { code: 0, token: newToken, refresh_token: `ref-${state.refreshCount}`, token_valid_time: 7200 })

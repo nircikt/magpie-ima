@@ -33,7 +33,7 @@ import {
   SESSION_ROTATE_TURNS,
   SESSION_TTL_MS,
 } from "./src/constants.mjs"
-import { ImaError, cookieFor } from "./src/http.mjs"
+import { ImaError, cookieFor, isAuthFailure } from "./src/http.mjs"
 import {
   accountFromPaste,
   accountOf,
@@ -164,6 +164,16 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
         log(`续期失败，继续用当前 token：${e?.message ?? e}`, "warn")
         return account
       }
+      // 到点了但原因是网络/代理/上游 5xx（不是服务端说令牌不行）：
+      // 这也不是掉线，报成可重试错误，magpie 不会把账号标成「已退出登录」。
+      if (!isAuthFailure(e)) {
+        throw Object.assign(new Error(`ima 续期暂时失败（网络问题，不是登录失效）：${e?.message ?? e}`), {
+          auth: false,
+          retryable: true,
+          network: true,
+          code: 0,
+        })
+      }
       throw Object.assign(new Error(`ima 续期失败：${e?.message ?? e}`), { auth: true, code: 41 })
     }
   }
@@ -254,7 +264,9 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
     try {
       account = await ensureFresh(account)
     } catch (e) {
-      return errorResponse(401, e?.message ?? "ima 续期失败", { signIn: "expired" })
+      // 网络/代理不通时不要报 401 —— 那会被宿主记成掉线，实际什么都没坏
+      if (isAuthFailure(e)) return errorResponse(401, e?.message ?? "ima 续期失败", { signIn: "expired" })
+      return errorResponse(503, e?.message ?? "ima 续期暂时失败", { signIn: "kept" })
     }
 
     const chat = parseChat(body)
@@ -429,7 +441,9 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
           const fresh = await ensureFresh(account, { save: true })
           return publicModels(await ensureCatalog(fresh))
         } catch (e) {
+          // 只有服务端说登录不行才报 expired；网络问题退回兜底目录，别让卡片变红
           if (e?.auth) throw Object.assign(new Error("ima 登录已失效，请重新登录"), { signIn: "expired" })
+          log(`目录取不到（${e?.message ?? e}），先用兜底目录`, "warn")
           return fallback
         }
       },
@@ -479,7 +493,12 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
           clearActivityCache()
           return { access: recordOf(next).access, refresh: next.refresh, expires: next.expires }
         } catch (e) {
-          throw Object.assign(new Error(`ima 续期失败：${e?.message ?? e}`), { signIn: "expired" })
+          // 网络/代理不通 ≠ 登录失效：报成可重试错误，magpie 才会稍后再试而不是写 lapsed
+          if (isAuthFailure(e)) throw Object.assign(new Error(`ima 续期失败：${e?.message ?? e}`), { signIn: "expired" })
+          throw Object.assign(new Error(`ima 续期暂时失败（网络问题，不是登录失效）：${e?.message ?? e}`), {
+            retryable: true,
+            network: true,
+          })
         }
       },
 

@@ -29,3 +29,14 @@
 只改名，不动逻辑。
 
 - `package.json` 加 `magpie.name = "ima"`：magpie 插件列表与 provider 面板的显示名从 `magpie-ima` 变成 `ima`。包名、provider id（`ima`）、登录凭据、安装 spec 全都不变。
+## 1.0.3 — 2026-12-08
+
+**「已退出登录」不再由网络故障引起。** 实机事故：magpie 把 `settings.json` 的代理注入成 `HTTPS_PROXY` 给每个插件进程，代理一死，续期请求 `ECONNREFUSED`，旧代码把它当登录失效 → 宿主写 `sign-in alert: lapsed ima …`，卡片变红，而令牌其实完好（直连续期一次即成功、`refresh_token` 未轮换）。
+
+- **错误分类**：新增 `isAuthFailure()`。只有业务码 `41` / `600001`、HTTP 401 才算登录失效；网络/代理不通、上游 5xx、限流（`3`）、403 都不算。
+- **网络层包装**：`fetch` 抛的 `TypeError` 统一包成 `ImaError(kind:"network")`，消息里点明「网络不通，不是登录失效」并带上当前代理地址。
+- **续期**：`ensureFresh()` 在令牌已过期但原因是网络问题时抛可重试错误（`auth:false, retryable:true`），不再抛 `auth:true`；`auth.refresh()` 只有服务端真拒绝时才给 `signIn:"expired"`。
+- **对话**：续期遇到网络问题回 `503` + `X-Magpie-Sign-In: kept`（原来一律 `401 expired`）。
+- **目录**：网络问题退回兜底表并记 warn，不打红卡片；服务端说登录失效时照旧抛 `signIn:"expired"`。
+- **doctor**：新增「代理」「直连 ima」两行 TCP 探测 —— 代理连不上时直接提示「卡片上的已退出登录多半是假的」。
+- **测试**：新增 `tests/auth-classify.test.mjs`（7 例，含假代理抛 `ECONNREFUSED` 的完整链路：`auth.refresh` / `loader` / `provider.models`）；顺手修掉 e2e 写死日期导致的次日假失败（活动日历用例改用北京时间现算）。全套 52 例通过。

@@ -118,7 +118,28 @@ export class ImaError extends Error {
     this.notAllowed = this.code === NOT_ALLOWED_CODE
     /** HTTP 403 且路由存在：服务端按客户端身份拒绝，重试没用。 */
     this.refused = this.status === 403
+    /** 网络层没通（代理死了 / DNS / 超时）：重试可能好，和「登录失效」是两件事。 */
+    this.network = kind === "network"
+    /** 值得再试一次的错误：网络、限流、上游 5xx。 */
+    this.retryable = this.network || this.busy || this.status >= 500
   }
+}
+
+/**
+ * 这个错到底是不是「登录态失效」。
+ *
+ * 只有服务端明确说令牌不行（业务码 41 / 600001、HTTP 401）才算。
+ * 代理没起来、DNS 挂了、上游 5xx 都不算 —— 把它们当登录失效，
+ * magpie 就会把好账号标成「已退出登录」（2026-12-08 实测事故：
+ * 宿主把 settings.json 的 proxy 注入所有插件进程，代理一死 ima 就掉线）。
+ */
+export function isAuthFailure(err) {
+  if (!err) return false
+  if (err instanceof ImaError) return err.auth
+  if (err.network) return false
+  const code = Number(err.code)
+  if (code === 41 || code === 600001) return true
+  return Number(err.status) === 401
 }
 
 function envelope(text, status, url) {
@@ -140,6 +161,29 @@ function envelope(text, status, url) {
 
 const shortUrl = (u) => String(u ?? "").replace(HOST, "")
 
+const NET_HINTS = /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|UND_ERR|proxy|socket hang up|fetch failed/i
+
+/**
+ * 出站请求的唯一出口。
+ *
+ * fetch 在网络层失败时抛的是没有 code 的 TypeError，插件上层分不清「代理死了」
+ * 和「令牌失效」；这里统一包成 kind: "network" 的 ImaError，并在消息里点明
+ * 是网络/代理问题 —— 这样 magpie 只会把它当临时故障，不会把账号标成掉线。
+ */
+async function send(url, init) {
+  try {
+    return await fetch(url, init)
+  } catch (e) {
+    const cause = e?.cause?.code || e?.cause?.message || e?.code || e?.name || ""
+    const why = String(e?.message || cause || "fetch failed")
+    const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || ""
+    const hint = NET_HINTS.test(`${why} ${cause}`)
+      ? `（网络不通，不是登录失效${cause ? `：${truncate(cause, 60)}` : ""}${proxy ? `；本机代理 ${truncate(proxy, 60)}` : ""}）`
+      : ""
+    throw new ImaError(`ima: ${shortUrl(url)} 连不上${hint}：${truncate(why, 120)}`, { kind: "network" })
+  }
+}
+
 /**
  * 一个 JSON POST。
  *
@@ -149,7 +193,7 @@ const shortUrl = (u) => String(u ?? "").replace(HOST, "")
  * @param {{timeout?: number, accept?: string, ua?: string}} [opts]
  */
 export async function postJson(url, body, account, opts = {}) {
-  const res = await fetch(url, {
+  const res = await send(url, {
     method: "POST",
     headers: headersFor(account, { accept: opts.accept, ua: opts.ua }),
     body: JSON.stringify(body ?? {}),
@@ -177,7 +221,7 @@ export async function postJson(url, body, account, opts = {}) {
 
 /** 一个 SSE POST。返回未读的 Response，事件由 chat.mjs 读。 */
 export async function postSSE(url, body, account, opts = {}) {
-  const res = await fetch(url, {
+  const res = await send(url, {
     method: "POST",
     headers: headersFor(account, { sse: true, ua: opts.ua }),
     body: JSON.stringify(body ?? {}),
@@ -194,4 +238,4 @@ export async function postSSE(url, body, account, opts = {}) {
   return res
 }
 
-export const _http = { TIMEOUT, truncate, shortUrl, envelope }
+export const _http = { TIMEOUT, truncate, shortUrl, envelope, send, isAuthFailure }

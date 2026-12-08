@@ -21,7 +21,7 @@ process.env.MAGPIE_IMA_HOST = mock.url
 
 const { ImaPlugin } = await import("../index.mjs")
 const { exchangeLogin } = await import("../src/login-qr.mjs")
-const { accountOf } = await import("../src/account.mjs")
+const { accountOf, beijingDay } = await import("../src/account.mjs")
 const { readActivity, clearActivityCache } = await import("../src/activity.mjs")
 
 after(async () => {
@@ -182,9 +182,12 @@ test("额度卡片：总额 + 每日福利 + 活动算力，全部 aside", async
 })
 
 test("活动日历：可领与已领不重复计数", async () => {
+  // 日期按北京时间现算：写死某一天会让这条用例在次日变成「today 是 null」的假失败
+  const today = beijingDay()
+  const yesterday = new Date(Date.now() + 8 * 3600_000 - 86400_000).toISOString().slice(0, 10)
   mock.state.activityRows = [
-    { date: "2026-12-07", status: 3, button: "签到", reward: 50 },
-    { date: "2026-12-06", status: 4, button: "已领取", reward: 50 },
+    { date: today, status: 3, button: "签到", reward: 50 },
+    { date: yesterday, status: 4, button: "已领取", reward: 50 },
   ]
   clearActivityCache()
   const act = await readActivity(accountOf(record("u-usage2")))
