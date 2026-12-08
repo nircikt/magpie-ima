@@ -198,7 +198,14 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     write("\n")
     const bad = report.steps.filter((s) => s.ok === false)
     write(bad.length ? `${bad.length} 项异常：${bad.map((s) => s.name.trim()).join(" / ")}\n` : "没有异常\n")
-    if (kbCount + copilotCount === 0) write("提示：目录是 0 条时先确认登录态是不是过期了（41 / 600001）\n")
+    if (kbCount + copilotCount === 0) {
+      const netDown = bad.some((s) => /网络不通/.test(String(s.detail)))
+      write(
+        netDown
+          ? "提示：目录 0 条且报「网络不通」→ 先修通路（代理 / DNS），登录态大概率没坏，别急着重登\n"
+          : "提示：目录是 0 条时先确认登录态是不是过期了（41 / 600001）\n",
+      )
+    }
   }
   const bad = report.steps.filter((s) => s.ok === false)
   return bad.length ? 1 : 0

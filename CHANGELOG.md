@@ -40,3 +40,6 @@
 - **目录**：网络问题退回兜底表并记 warn，不打红卡片；服务端说登录失效时照旧抛 `signIn:"expired"`。
 - **doctor**：新增「代理」「直连 ima」两行 TCP 探测 —— 代理连不上时直接提示「卡片上的已退出登录多半是假的」。
 - **测试**：新增 `tests/auth-classify.test.mjs`（7 例，含假代理抛 `ECONNREFUSED` 的完整链路：`auth.refresh` / `loader` / `provider.models`）；顺手修掉 e2e 写死日期导致的次日假失败（活动日历用例改用北京时间现算）。全套 52 例通过。
+## 1.0.4 — 2026-12-08
+
+- **doctor 结论更准**：目录 0 条时，如果异常详情里带「网络不通」，提示改成「先修通路（代理 / DNS），登录态大概率没坏，别急着重登」；只有真的是 41 / 600001 才指向重登。实测：HTTPS_PROXY=http://127.0.0.1:9 bun scripts/doctor.mjs → 代理行报 ECONNREFUSED、每步都写「网络不通，不是登录失效」。
