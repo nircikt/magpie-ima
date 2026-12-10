@@ -33,7 +33,8 @@ export function makeQimei() {
 }
 
 /** ① 申请二维码。返回 { uuid, qr(data URI), qimei } */
-export async function startQr({ host = HOST } = {}) {
+export async function startQr({ host = HOST, fetchImpl } = {}) {
+  const doFetch = typeof fetchImpl === "function" ? fetchImpl : fetch
   const state = randomUUID()
   const u = new URL("https://open.weixin.qq.com/connect/qrconnect")
   u.search = new URLSearchParams({
@@ -44,7 +45,7 @@ export async function startQr({ host = HOST } = {}) {
     state,
   }).toString()
 
-  const res = await fetch(u, {
+  const res = await doFetch(u, {
     headers: { "User-Agent": BROWSER_UA, Referer: host + "/", Accept: "*/*" },
     signal: timed(15_000),
   })
@@ -53,7 +54,7 @@ export async function startQr({ host = HOST } = {}) {
   const uuid = /(?:uuid=|connect\/qrcode\/)([A-Za-z0-9_-]+)/.exec(html)?.[1]
   if (!uuid) throw new Error("微信没有返回可用二维码，请重试")
 
-  const img = await fetch(`https://open.weixin.qq.com/connect/qrcode/${uuid}`, {
+  const img = await doFetch(`https://open.weixin.qq.com/connect/qrcode/${uuid}`, {
     headers: { "User-Agent": BROWSER_UA, Referer: host + "/", Accept: "*/*" },
     signal: timed(15_000),
   })
@@ -67,11 +68,12 @@ export async function startQr({ host = HOST } = {}) {
  * ② 轮询扫码状态。长连接一次最多挂 25 秒。
  * @returns {{status:"waiting"|"scanned"|"success"|"cancelled"|"expired", code?:string}}
  */
-export async function pollQr(uuid, { host = HOST } = {}) {
+export async function pollQr(uuid, { host = HOST, fetchImpl } = {}) {
+  const doFetch = typeof fetchImpl === "function" ? fetchImpl : fetch
   const url = `https://long.open.weixin.qq.com/connect/l/qrconnect?uuid=${uuid}&_=${Date.now()}`
   let body = ""
   try {
-    const res = await fetch(url, {
+    const res = await doFetch(url, {
       headers: { "User-Agent": BROWSER_UA, Referer: host + "/", Accept: "text/plain" },
       signal: timed(35_000),
     })
@@ -89,14 +91,15 @@ export async function pollQr(uuid, { host = HOST } = {}) {
 }
 
 /** ③ 用微信 code 换 ima 的 token，并拼出 x-ima-cookie。 */
-export async function exchangeLogin(code, qimei, { host = HOST } = {}) {
+export async function exchangeLogin(code, qimei, { host = HOST, fetchImpl } = {}) {
+  const doFetch = typeof fetchImpl === "function" ? fetchImpl : fetch
   const body = {
     client_info: { platform: "H5", qimei36: qimei, client_type: Number(CLIENT_TYPE_WEB), web_version: WEB_VERSION },
     account_type: 2, // LoginCodeTypeWxOauth
     code,
     auth_appid: WX_APPID,
   }
-  const res = await fetch(`${host}/cgi-bin/auth_login/login`, {
+  const res = await doFetch(`${host}/cgi-bin/auth_login/login`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json; charset=utf-8",
@@ -224,7 +227,7 @@ export function openBrowser(url) {
  *
  * @returns {Promise<{url:string, sid:string, wait:()=>Promise<object>, close:()=>void}>}
  */
-export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_000, open = true } = {}) {
+export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_000, open = true, fetchImpl } = {}) {
   const sessions = new Map()
   const sid = randomUUID()
 
@@ -235,7 +238,7 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
 
   const fetchQr = async (s) => {
     try {
-      Object.assign(s, await startQr(), { phase: "waiting", result: null, error: null, phaseAt: Date.now() })
+      Object.assign(s, await startQr({ fetchImpl }), { phase: "waiting", result: null, error: null, phaseAt: Date.now() })
     } catch (e) {
       s.error = `二维码拿不到：${e?.message ?? e}`
       s.phase = "error"
@@ -301,36 +304,49 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
   const url = `http://127.0.0.1:${actualPort}/q?sid=${sid}`
   if (open) openBrowser(url)
 
-  // 唯一的推进循环：页面只读状态，不并发轮询
+  // 唯一的推进循环：页面只读状态，不并发轮询。
+  // 循环是常驻状态机：过期/失败只改 phase，不 return；否则「换一张」后
+  // 新二维码再也没人轮询。每轮退避，避免上游秒回 402/网络失败时打成请求洪水。
   let stopped = false
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   const loop = (async () => {
     while (!stopped) {
       const s = sessions.get(sid)
       if (!s || s.result) return
-      if (s.phase === "error") return
+      if (s.phase === "cancelled") return
+      if (s.phase === "error" || s.phase === "expired") {
+        await sleep(500)
+        continue
+      }
       if (!s.uuid) {
         // 二维码还没到：等后台那一份，别空转轮询
         await ready
-        if (s.phase === "error") return
+        if (s.phase === "error") continue
+        await sleep(500)
         continue
       }
-      if (Date.now() - s.phaseAt > QR_TTL_MS && !s.refreshing) {
+      if (Date.now() - s.phaseAt > QR_TTL_MS) {
         s.phase = "expired"
-        return
+        await sleep(500)
+        continue
       }
       let r
       try {
-        r = await pollQr(s.uuid)
+        r = await pollQr(s.uuid, { fetchImpl })
       } catch (e) {
         s.phase = "waiting"
+        await sleep(800)
         continue
       }
       if (r.status === "success") {
         try {
           s.phase = "exchanging"
-          s.result = await exchangeLogin(r.code, s.qimei)
+          s.result = await exchangeLogin(r.code, s.qimei, { fetchImpl })
         } catch (e) {
           s.error = String(e?.message ?? e)
+          s.phase = "error"
+          await sleep(500)
+          continue
         }
         return
       }
@@ -338,6 +354,7 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
       else if (r.status === "expired") s.phase = "expired"
       else if (r.status === "cancelled") s.phase = "cancelled"
       else s.phase = s.phase === "scanned" ? "scanned" : "waiting"
+      await sleep(800)
     }
   })()
 
@@ -355,10 +372,9 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
       const s = sessions.get(sid)
       if (!s) return { ok: false, error: "扫码会话已结束，请重新点登录" }
       if (s.result) return { ok: true, account: s.result }
-      if (s.error) return { ok: false, error: s.error }
-      if (s.phase === "error") return { ok: false, error: s.error || "二维码拿不到" }
       if (s.phase === "cancelled") return { ok: false, error: "手机上取消了登录" }
-      if (s.phase === "expired") return { ok: false, error: "二维码已过期，请重新点登录" }
+      // error / expired 不提前结束：页面可以「换一张」继续同一会话；
+      // 宿主 callback 若在这里就返回失败，finally 会 close 掉会话，换码变成死路。
       await new Promise((r) => setTimeout(r, 700))
     }
     return { ok: false, error: "扫码超时，请重新点登录" }

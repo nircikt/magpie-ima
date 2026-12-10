@@ -8,19 +8,19 @@ import { postJson, postSSE } from "./http.mjs"
 import { applyTokens } from "./account.mjs"
 
 /** 账号自己的模型目录。body 决定 scene：{} 免费 / {scene:1} Copilot。 */
-export async function readModels(account, body = {}, { timeout = 20_000 } = {}) {
-  const env = await postJson(EP.models, body, account, { timeout })
+export async function readModels(account, body = {}, { timeout = 20_000, fetchImpl } = {}) {
+  const env = await postJson(EP.models, body, account, { timeout, fetchImpl })
   const rows = env?.models ?? env?.data?.models ?? env?.list ?? env?.data?.list ?? []
   return Array.isArray(rows) ? rows : []
 }
 
 /** 开一个会话。robot 决定是知识库问答（10000）还是 Copilot（15）。 */
-export async function initSession(account, { name = "", robot = 10_000, msgsLimit = 20, signal } = {}) {
+export async function initSession(account, { name = "", robot = 10_000, msgsLimit = 20, signal, fetchImpl } = {}) {
   const env = await postJson(
     EP.initSession,
     { env_info: { interact_type: 2, robot_type: robot }, name: String(name).trim().slice(0, 50) || "新对话", msgs_limit: msgsLimit },
     account,
-    { timeout: 15_000, signal },
+    { timeout: 15_000, signal, fetchImpl },
   )
   // session_id 在信封顶层，不在 data 里；读错位置就是「code 0 却没有 session_id」
   const id = String(env.session_id || env.sessionId || env.data?.session_id || "")
@@ -29,7 +29,7 @@ export async function initSession(account, { name = "", robot = 10_000, msgsLimi
 }
 
 /** 一问一答（SSE）。model 是 { type, modelId, robot }。 */
-export async function ask(account, { sessionId, question, model, signal }) {
+export async function ask(account, { sessionId, question, model, signal, fetchImpl }) {
   const robot = Number(model?.robot ?? 10_000)
   const body = {
     session_id: sessionId,
@@ -46,21 +46,21 @@ export async function ask(account, { sessionId, question, model, signal }) {
     // Copilot 的客户端会带这两项；带空的与不带等价，但带上更接近官方请求
     ...(robot === 15 ? { history_info: {}, client_tools: [] } : {}),
   }
-  return await postSSE(EP.qa, body, account, { signal })
+  return await postSSE(EP.qa, body, account, { signal, fetchImpl })
 }
 
 /**
  * 换一个新 access token。
  * refresh_token 长效（约一年），每次续期都会轮换，所以必须写回账号记录。
  */
-export async function refreshToken(account) {
+export async function refreshToken(account, { fetchImpl } = {}) {
   const refresh = String(account?.refresh || "")
   if (!refresh) throw Object.assign(new Error("ima 的登录态没有 refresh_token"), { auth: true, code: 41 })
   const env = await postJson(
     EP.refresh,
     { refresh_token: refresh, user_id: String(account?.uid || ""), registration_id: "" },
     { ...account, access: account.access || refresh },
-    { timeout: 15_000 },
+    { timeout: 15_000, fetchImpl },
   )
   const token = String(env.token || env.Token || env.data?.token || "")
   if (!token) throw Object.assign(new Error("ima 的续期没有返回 token"), { auth: true, code: 41 })

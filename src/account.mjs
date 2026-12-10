@@ -86,7 +86,11 @@ export function normalize(raw) {
   const access = String(raw.access ?? raw.token ?? "").trim()
   if (!access) return null
 
+  // expires 单位不统一：宿主/本插件写毫秒 epoch，粘贴/老记录可能给秒 epoch
+  // （1.76e9）或相对 TTL 秒（7200）。一律归一成毫秒 epoch，否则 7200 会被当
+  // 1970 年，recordOf 写回后宿主立刻判过期、反复触发续期。
   let expires = num(raw.expires)
+  if (expires > 0 && expires < 1e11) expires = expires > 1e9 ? expires * 1000 : Date.now() + expires * 1000
   if (!expires) {
     const t = num(raw.token_valid_time ?? raw.tokenValidTime)
     if (t > 1e12) expires = t
@@ -120,6 +124,8 @@ export function normalize(raw) {
 export function recordOf(account) {
   return {
     type: "oauth",
+    // auth.set 是整体替换；uid 是宿主账号身份/去重字段，续期写回不能抹掉。
+    uid: String(account?.uid || ""),
     access: JSON.stringify({
       access: account.access,
       refresh: account.refresh,

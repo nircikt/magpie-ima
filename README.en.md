@@ -47,12 +47,12 @@ check-in   read the ledger first, try to claim, then report what actually happen
 - Reads evidence first: if the ledger already shows today's reward, it reports `done` with the amount from the ledger.
 - Otherwise it tries ima's claim endpoint (several body shapes).
 - If the server only allows its own client (403), it reports `failed` and says to tap check-in in the app — the plugin re-checks the ledger afterwards.
-- Per-day cooldown, and a 30-minute failure cooldown so a pending reward does not paint a red row all morning.
+- Per-day cooldown, and a 30-second failure cooldown so a transient network error does not block the day's claim.
 
 ### Diagnostics
 - `npm run doctor` — sign-in state, both catalogs, balance, activity calendar, today's ledger, the usage card; `--checkin` also claims.
 - `npm run check` — static self-check (hook shapes, User-Agent, model fields, outcome values, credential leaks).
-- `npm test` — 96 cases against a local fake ima.
+- `npm test` — 147 cases against a local fake ima.
 
 ## Install
 
@@ -72,7 +72,6 @@ Then **login → WeChat QR**, scan, confirm. Pick `hy3` or `deepseek-v4.1-flash`
 | Turns carried into a new session | 4 | context kept across session rotation |
 | QR page port | 4391 | random port if taken |
 | Answer idle timeout (ms) | 45000 | error out when upstream only sends heartbeats |
-| Status panel port | 3455 | local service port for the ima status panel |
 
 ## Tools
 
@@ -82,7 +81,7 @@ The chat models still declare `toolcall: false` — ima's Q&A endpoint has no to
 - `ima_checkin_status` — read-only check-in state, never claims;
 - `ima_probe` — validates the sign-in via the balance endpoint only; no chat request and no credit spent.
 
-All three read the same magpie account pool, forward `ctx.abort`, and return structured errors instead of calling a missing quota "zero". The plugin also ships a read-only status panel (`ui.html`, port 3455, set `pagePort` to change it); it talks only through the host bridge with `usage:summary` / `providers:list` permissions.
+All three read the same magpie account pool, forward `ctx.abort`, and return structured errors instead of calling a missing quota "zero". The tools factory is re-exported from the main entry because the host only loads functions exported there. The plugin also ships a read-only status panel (`ui.html`); it talks only through the host bridge with `usage:summary` / `providers:list` permissions and needs no local service port.
 
 ## Boundaries
 

@@ -1,6 +1,6 @@
 {
   "name": "magpie-ima",
-  "version": "1.0.6",
+  "version": "1.0.13",
   "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动面板、每日福利签到。",
   "type": "module",
   "main": "index.mjs",
@@ -37,26 +37,27 @@
     "deepseek"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nircikt/magpie-ima.git"
+  },
   "engines": {
     "node": ">=20"
   },
   "magpie": {
     "name": "ima",
-    "summary": "ima（腾讯 ima.copilot）：扫码登录、免费与 Copilot 模型、算力与活动面板、每日福利签到。",
+    "summary": {
+      "en": "ima (Tencent ima.copilot): QR login, free & Copilot models, quota/activity panels, daily check-in.",
+      "zh": "ima（腾讯 ima.copilot）：扫码登录、免费与 Copilot 模型、算力与活动面板、每日福利签到。"
+    },
     "icon": "https://ima.qq.com/favicon.ico",
     "maxConcurrency": 2,
     "page": {
       "title": "ima 状态",
-      "file": "./ui.html",
-      "service": { "port": 3455, "option": "pagePort" }
+      "file": "./ui.html"
     },
     "permissions": ["usage:summary", "providers:list"],
     "options": {
-      "pagePort": {
-        "type": "string",
-        "title": "状态面板服务端口（默认 3455）",
-        "default": "3455"
-      },
       "qrPort": {
         "type": "string",
         "title": "扫码登录页端口（默认 4391）",
@@ -69,8 +70,8 @@
       },
       "carryTurns": {
         "type": "string",
-        "title": "带上前几轮对话当上下文（默认 4）",
-        "default": "4"
+        "title": "每轮捎带的历史条数（默认 8）",
+        "default": "8"
       },
       "includeCopilot": {
         "type": "boolean",

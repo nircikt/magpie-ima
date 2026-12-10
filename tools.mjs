@@ -7,19 +7,20 @@
 //
 // 工具名写短名，前缀由宿主加；返回值一律是普通可 JSON 序列化对象。
 
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-import { EP, HISTORY_MAX_PAGE_SIZE } from "./src/constants.mjs"
+import { EP } from "./src/constants.mjs"
 import { accountOf } from "./src/account.mjs"
 import { ImaError, postJson } from "./src/http.mjs"
 import {
   activityGrants,
   dailyGrants,
   isClaimed,
-  normalizeDayRow,
-  pickDayRows,
+  readActivity,
+  readBalance,
+  readHistory,
   summarizeCheckin,
   todayGrants,
 } from "./src/activity.mjs"
@@ -65,12 +66,14 @@ function checkArgs(args) {
 
 /** plugin-auth.json 的查找顺序：本次 ctx.directory → 工厂 input.directory → 宿主配置目录。 */
 function authFileOf(input, ctx, options = {}) {
+  // 宿主配置目录优先：ctx.directory 是工具调用时的工作目录，项目里若恰好有同名
+  // plugin-auth.json 不该劫持真实凭据池。
   const candidates = [
-    ctx?.directory,
-    input?.directory,
-    options.directory,
     process.env.MAGPIE_CONFIG_DIR,
     join(homedir(), ".config", "magpie"),
+    options.directory,
+    input?.directory,
+    ctx?.directory,
   ]
   for (const dir of candidates) {
     if (typeof dir !== "string" || !dir.trim()) continue
@@ -80,6 +83,9 @@ function authFileOf(input, ctx, options = {}) {
   return null
 }
 
+/** 凭据文件按 mtime+size 记忆化：文件没变就不重复同步读盘+解析（每次工具调用都读一遍是白阻塞主线程）。 */
+const authMemo = new Map() // file -> { mtimeMs, size, store }
+
 /** 从账号池里挑 ima / ima#* 的一条可用记录；只读，不写回。 */
 function accountOfInput(input, ctx, options) {
   const file = authFileOf(input, ctx, options)
@@ -88,7 +94,14 @@ function accountOfInput(input, ctx, options) {
   }
   let store
   try {
-    store = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""))
+    const st = statSync(file)
+    const hit = authMemo.get(file)
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      store = hit.store
+    } else {
+      store = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""))
+      authMemo.set(file, { mtimeMs: st.mtimeMs, size: st.size, store })
+    }
   } catch {
     return { error: fail("BAD_ACCOUNT", "ima 凭据库 plugin-auth.json 读不出来（文件损坏或权限不足）", 401) }
   }
@@ -96,14 +109,35 @@ function accountOfInput(input, ctx, options) {
     return { error: fail("BAD_ACCOUNT", "ima 凭据库格式不对", 401) }
   }
   const slots = Object.keys(store).filter((k) => k === PROVIDER || k.startsWith(`${PROVIDER}#`))
-  // magpie 的默认槽是裸 id；多条账号按 metadata.savedAt 倒序挑最近登录的。
-  slots.sort((a, b) => {
-    if (a === PROVIDER) return -1
-    if (b === PROVIDER) return 1
-    return String(store[b]?.metadata?.savedAt ?? "").localeCompare(String(store[a]?.metadata?.savedAt ?? ""))
+  const now = Date.now()
+  const usable = (record) => {
+    if (!record || typeof record !== "object") return false
+    const raw = `${String(record.access ?? "")} ${String(record.key ?? "")}`
+    if (/\{\{\s*SECRET_/.test(raw)) return false
+    const account = accountOf(record)
+    if (!account?.access) return false
+    // 过期且没有 refresh 的票是死票，不该挡住其它可用账号。
+    // 口径必须用 normalize 之后的 account.expires：原始 record.expires 可能是
+    // 秒（老记录/粘贴），直接当毫秒比会把有效账号判成 1970 年就过期。
+    const expires = Number(account.expires ?? record.expires ?? 0)
+    if (expires && expires <= now && !account.refresh) return false
+    return true
+  }
+  const savedAt = (slot) => String(store[slot]?.metadata?.savedAt ?? "")
+  const expiresOf = (slot) => {
+    const a = accountOf(store[slot])
+    return Number(a?.expires ?? store[slot]?.expires ?? 0)
+  }
+  // 默认槽（裸 id）只有在它自己可用时才优先；否则按最近登录（savedAt 缺失回退 expires）挑。
+  const rest = slots.filter((s) => s !== PROVIDER)
+  rest.sort((a, b) => {
+    const sa = savedAt(a), sb = savedAt(b)
+    if (sa !== sb) return sb.localeCompare(sa)
+    return expiresOf(b) - expiresOf(a)
   })
+  const ordered = usable(store[PROVIDER]) ? [PROVIDER, ...rest] : rest
   let bad = null
-  for (const slot of slots) {
+  for (const slot of ordered) {
     const record = store[slot]
     if (!record || typeof record !== "object") continue
     const raw = `${String(record.access ?? "")} ${String(record.key ?? "")}`
@@ -111,9 +145,8 @@ function accountOfInput(input, ctx, options) {
       bad ??= fail("BAD_ACCOUNT", "ima 账号记录里是占位符令牌，请重新登录", 401)
       continue
     }
-    // accountOf 认识本插件写进 access 的整份 JSON，也认老账号的裸 token / 粘贴 cookie。
     const account = accountOf(record)
-    if (account?.access) return { account, slot }
+    if (account?.access && usable(record)) return { account, slot }
   }
   if (bad) return { error: bad }
   return {
@@ -125,61 +158,39 @@ function accountOfInput(input, ctx, options) {
   }
 }
 
-const rowsOf = (env) => {
-  const rows = env?.records ?? env?.data?.records ?? env?.list ?? env?.data?.list ?? []
-  return Array.isArray(rows) ? rows : []
-}
-
-function activityOf(env) {
-  if (!env) return { ok: false, days: [], today: null, claimable: [], claimed: [], error: "活动日历读不到" }
-  const days = pickDayRows(env).map(normalizeDayRow)
-  return {
-    ok: true,
-    days,
-    today: days.find((d) => d.day === "今日") || null,
-    checkinDays: num(env?.checkin_days ?? env?.checkinDays),
-    totalRewardPoints: num(env?.total_reward_points ?? env?.totalRewardPoints),
-    claimable: days.filter(
-      (d) =>
-        !isClaimed(d) &&
-        (d.status === 3 || /待领|可领|去领/.test(d.button) || (/签到/.test(d.button) && !/解锁/.test(d.button))),
-    ),
-    claimed: days.filter(isClaimed),
-  }
-}
-
 /** 额度：与 src/usage.mjs 同一套三个端点，但这里把 ctx.abort 透给每一次 postJson。 */
-async function readQuota(account, signal) {
-  const [balanceEnv, activityEnv, historyEnv] = await Promise.all([
-    postJson(EP.balance, {}, account, { timeout: TIMEOUT, signal }),
-    postJson(EP.activityInfo, {}, account, { timeout: TIMEOUT, signal }).catch((e) => {
+async function readQuota(account, signal, fetchImpl) {
+  // 复用 src/activity.mjs 的缓存 + inflight：额度卡片刚拉过的三个端点，
+  // 工具不再重打一遍（旧实现每次工具调用都直连 postJson，5 次查询 = 15 次上游）。
+  const [balance, act, historyRows] = await Promise.all([
+    readBalance(account, { fetchImpl, signal }),
+    readActivity(account, { fetchImpl, signal }).catch((e) => {
       if (e?.cancelled) throw e
-      return null
+      return { ok: false, days: [], today: null, claimable: [], claimed: [] }
     }),
-    postJson(EP.history, { tab: 2, page_size: HISTORY_MAX_PAGE_SIZE }, account, { timeout: TIMEOUT, signal }).catch((e) => {
+    readHistory(account, { fetchImpl, signal }).catch((e) => {
       if (e?.cancelled) throw e
       return null
     }),
   ])
 
-  const total = num(balanceEnv?.display_amount ?? balanceEnv?.balance)
-  const activity = num(balanceEnv?.display_activity_amount)
-  const paid = num(balanceEnv?.display_paid_amount)
-  const cash = num(balanceEnv?.real_balance)
-  if (!balanceEnv?.display_amount && !balanceEnv?.balance && !balanceEnv?.display_activity_amount) {
-    throw new Error("ima: 余额接口没有返回数字")
-  }
+  const total = balance.total
+  const activity = balance.activity ?? 0
+  const paid = balance.paid ?? 0
+  const cash = balance.cash ?? 0
 
   let grants = []
+  const historyOk = historyRows !== null
   try {
-    if (historyEnv) grants = todayGrants(rowsOf(historyEnv), Date.now())
+    if (historyOk) grants = todayGrants(historyRows, Date.now())
   } catch {
     // 流水读不到只影响「今天到账了什么」，不影响余额
   }
-  const act = activityOf(activityEnv)
   const windows = []
   const daily = dailyGrants(grants)
-  if (daily.length) {
+  if (!historyOk) {
+    windows.push({ name: "每日福利", display: "流水读不到（无法确认今日是否到账）", aside: true })
+  } else if (daily.length) {
     const credit = daily.reduce((n, g) => n + g.amount, 0)
     const at = new Date(daily[0].ts).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
@@ -204,7 +215,8 @@ async function readQuota(account, signal) {
     })
   }
   if (act.ok && act.days.length) {
-    const parts = [`已签 ${fmt(act.checkinDays)} 天`]
+    const parts = []
+    if (act.checkinDays !== null) parts.push(`已签 ${fmt(act.checkinDays)} 天`)
     if (act.today) {
       if (isClaimed(act.today)) {
         parts.push(`今日已领${act.today.reward ? ` ${act.today.rewardText || `+${fmt(act.today.reward)} 算力`}` : ""}`)
@@ -215,40 +227,43 @@ async function readQuota(account, signal) {
       }
     }
     if (act.totalRewardPoints > 0) parts.push(`累计 ${fmt(act.totalRewardPoints)} 算力`)
-    windows.push({ name: "签到日历", display: parts.join(" · "), aside: true })
+    if (parts.length) windows.push({ name: "签到日历", display: parts.join(" · "), aside: true })
   }
 
+  const balanceText = total === null ? "读不到" : `${fmt(total)} 算力`
   return {
-    balance: `${fmt(total)} 算力`,
+    balance: balanceText,
     detail: { total, activity, paid, cash, unit: "算力" },
-    message: `ima 额度：总额 ${fmt(total)} 算力（活动 ${fmt(activity)} / 付费 ${fmt(paid)}）`,
+    message: total === null ? "ima 额度：总额读不到（活动/付费字段仍如实给出）" : `ima 额度：总额 ${fmt(total)} 算力（活动 ${fmt(activity)} / 付费 ${fmt(paid)}）`,
     windows,
   }
 }
 
 /** 签到状态：只拼 summarizeCheckin 的证据，绝不调 claimDaily。 */
-async function readCheckin(account, signal) {
-  const [activityEnv, historyEnv] = await Promise.all([
-    postJson(EP.activityInfo, {}, account, { timeout: TIMEOUT, signal }).catch((e) => {
+async function readCheckin(account, signal, fetchImpl) {
+  const [act, historyRows] = await Promise.all([
+    readActivity(account, { fetchImpl, signal }).catch((e) => {
       if (e?.cancelled) throw e
-      return null
+      return { ok: false, days: [], today: null, claimable: [], claimed: [] }
     }),
-    postJson(EP.history, { tab: 2, page_size: HISTORY_MAX_PAGE_SIZE }, account, { timeout: TIMEOUT, signal }).catch((e) => {
+    readHistory(account, { fetchImpl, signal }).catch((e) => {
       if (e?.cancelled) throw e
       return null
     }),
   ])
-  const grants = historyEnv ? todayGrants(rowsOf(historyEnv), Date.now()) : []
-  const act = activityOf(activityEnv)
+  const historyOk = historyRows !== null
+  const grants = historyOk ? todayGrants(historyRows, Date.now()) : []
   const result = summarizeCheckin({ grants, activity: act, now: Date.now() })
   return {
     readOnly: true,
     outcome: result.outcome,
     credit: result.credit ?? null,
     message:
-      act.claimable?.length && !dailyGrants(grants).length
-        ? `${result.message}；日历显示今日可领（只读工具未执行领取）`
-        : result.message,
+      !historyOk
+        ? `${result.message}；流水读不到，无法确认今日到账`
+        : act.claimable?.length && !dailyGrants(grants).length
+          ? `${result.message}；日历显示今日可领（只读工具未执行领取）`
+          : result.message,
     checkinDays: act.checkinDays ?? null,
     today: act.today
       ? { day: act.today.day, status: act.today.status, button: act.today.button, rewardText: act.today.rewardText }
@@ -257,8 +272,8 @@ async function readCheckin(account, signal) {
 }
 
 /** 登录探测：打余额接口就够判 token 是否有效；只读、不扣聊天算力。 */
-async function probeLogin(account, signal) {
-  await postJson(EP.balance, {}, account, { timeout: TIMEOUT, signal })
+async function probeLogin(account, signal, fetchImpl) {
+  await postJson(EP.balance, {}, account, { timeout: TIMEOUT, signal, fetchImpl })
   return {
     signedIn: true,
     tokenValid: true,
@@ -271,10 +286,11 @@ function wrapError(err) {
     return fail("ABORTED", "请求已取消", 499, { detail: safeMessage(err) })
   }
   const status = Number(err?.status) || 0
+  if (err?.timeout) return fail("UPSTREAM_ERROR", "ima 上游超时，请稍后重试", 504, { detail: safeMessage(err) })
   if (err instanceof ImaError && (err.auth || status === 401)) {
     return fail("AUTH_EXPIRED", "ima 登录态已失效，请在 magpie 里重新登录", 401)
   }
-  if (err instanceof ImaError && err.busy) return fail("RATE_LIMITED", "ima 算力不足或请求过于频繁，稍后重试", 429)
+  if (err instanceof ImaError && err.busy) return fail("RATE_LIMITED", "ima 请求过于频繁，触发限流（非欠费/余额不足，无需充值，稍后重试）", 429)
   if (err?.status === 403 || err?.refused) return fail("REFUSED", "ima 拒绝了这个请求（服务端 403）", 403)
   return fail("UPSTREAM_ERROR", safeMessage(err) || "ima 请求失败", status || 502)
 }
@@ -282,6 +298,7 @@ function wrapError(err) {
 export const ImaToolsPlugin = async (input = {}, options = {}) => {
   // 与 §P5 权威骨架一致：options / input.options / input.magpie.options 合并。
   const merged = { ...options, ...(input?.options || {}), ...(input?.magpie?.options || {}) }
+  const fetchImpl = typeof options?.fetch === "function" ? options.fetch : typeof merged.fetch === "function" ? merged.fetch : undefined
 
   const run = async (name, args, ctx, work) => {
     try {
@@ -289,7 +306,7 @@ export const ImaToolsPlugin = async (input = {}, options = {}) => {
       const cred = accountOfInput(input, ctx, merged)
       if (cred.error) return cred.error
       const signal = ctx?.abort || undefined
-      const data = await work(cred.account, signal)
+      const data = await work(cred.account, signal, fetchImpl)
       return {
         ok: true,
         tool: name,

@@ -44,15 +44,20 @@ export default {
       res.end(JSON.stringify(body))
     }
 
-    // 摘要纯函数：只从宿主网关已给的 JSON 里摘字段，缺字段一律 null（= 读不到）
+    // 摘要纯函数：只从宿主网关已给的 JSON 里摘字段，缺字段一律 null（= 读不到）。
+    // 网关 /v1/magpie/* 实际返回 { object:"list", data:[...] }；旧代码直接读
+    // 外层对象，provider/quotas 永远 null。这里同时兼容裸数组和 data 包裹。
+    const rowsOf = (v) => (Array.isArray(v) ? v : Array.isArray(v?.data) ? v.data : Array.isArray(v?.providers) ? v.providers : [])
     const summarize = (quotas, accounts) => {
       const pick = (v) => (v === undefined || v === null || v === "" ? null : v)
-      const providers = Array.isArray(accounts) ? accounts : Array.isArray(accounts?.providers) ? accounts.providers : []
+      const providers = rowsOf(accounts)
+      const quotaRows = rowsOf(quotas)
       const ima = providers.find((p) => p && (p.id === "ima" || p.provider === "ima"))
+      const q = quotaRows.find((row) => row && (row.provider === "ima" || row.id === "ima"))
       return {
         plugin: "ima",
-        provider: ima ? { enabled: pick(ima.enabled ?? ima.on), name: pick(ima.name) } : null,
-        quotas: quotas && typeof quotas === "object" ? { plan: pick(quotas.plan), detail: pick(quotas.summary ?? quotas.balance) } : null,
+        provider: ima ? { enabled: pick(ima.on ?? ima.enabled), name: pick(ima.providerName ?? ima.name) } : null,
+        quotas: q ? { plan: pick(q.plan), detail: pick(q.balance ?? q.summary ?? q.windows?.[0]?.display) } : null,
         // 不返回任何 token / cookie / access 字段；只给状态布尔与展示文案
         note: "摘要只读；详细数值以宿主用量卡片为准。",
       }
@@ -62,8 +67,8 @@ export default {
       try {
         const base = "http://127.0.0.1:3425/v1/magpie"
         const [qRes, aRes] = await Promise.all([
-          fetchImpl(`${base}/quotas`, { headers: { Accept: "application/json" } }),
-          fetchImpl(`${base}/accounts`, { headers: { Accept: "application/json" } }),
+          fetchImpl(`${base}/quotas`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5_000) }),
+          fetchImpl(`${base}/accounts`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5_000) }),
         ])
         const quotas = qRes?.ok ? await qRes.json() : null
         const accounts = aRes?.ok ? await aRes.json() : null
@@ -104,13 +109,22 @@ export default {
       json(res, 404, { error: "读不到" })
     })
 
-    await new Promise((resolve, reject) => {
-      http.once("error", reject)
-      http.listen(port, host, () => {
-        http.off("error", reject)
-        resolve()
+    // 端口被占（第二个实例 / 残留进程 / 别的程序）时回退随机端口，而不是 reject
+    // 成 unhandledRejection。与扫码页「被占就换随机端口」同一兜底。
+    const listen = (p) =>
+      new Promise((resolve, reject) => {
+        http.once("error", reject)
+        http.listen(p, host, () => {
+          http.off("error", reject)
+          resolve()
+        })
       })
-    })
+    try {
+      await listen(port)
+    } catch (e) {
+      if (e?.code !== "EADDRINUSE") throw e
+      await listen(0)
+    }
 
     return {
       port: http.address()?.port ?? port,

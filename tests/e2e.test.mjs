@@ -21,7 +21,11 @@ process.env.MAGPIE_IMA_HOST = mock.url
 
 const { ImaPlugin } = await import("../index.mjs")
 const { exchangeLogin } = await import("../src/login-qr.mjs")
-const { accountOf, beijingDay } = await import("../src/account.mjs")
+const { accountOf, beijingDay, beijingMidnight } = await import("../src/account.mjs")
+
+// 「今天」的流水时间戳：刚过北京零点时 Date.now()-1h 会落到昨天，
+// 用 max(今天零点+1s, now-60s) 保证既在今天又不晚于现在。
+const todayTs = () => Math.max(beijingMidnight() + 1000, Date.now() - 60_000)
 const { readActivity, clearActivityCache } = await import("../src/activity.mjs")
 
 after(async () => {
@@ -161,12 +165,14 @@ test("关掉 Copilot 选项后目录里只剩免费模型", async () => {
 test("额度卡片：总额 + 每日福利 + 活动算力，全部 aside", async () => {
   const { plugin } = await pluginWith()
   mock.state.grants = [
-    { title: "每日登录福利", amount: 50, ts: Date.now() - 3600_000 },
-    { title: "活动奖励", amount: 20, ts: Date.now() - 1800_000 },
+    { title: "每日登录福利", amount: 50, ts: todayTs() },
+    { title: "活动奖励", amount: 20, ts: todayTs() },
   ]
+  const today = beijingDay()
+  const yesterday = new Date(Date.now() + 8 * 3600_000 - 86400_000).toISOString().slice(0, 10)
   mock.state.activityRows = [
-    { date: "2026-12-07", status: 4, button: "已领取", reward: 50 },
-    { date: "2026-12-06", status: 4, button: "已领取", reward: 50 },
+    { date: today, status: 4, button: "已领取", reward: 50 },
+    { date: yesterday, status: 4, button: "已领取", reward: 50 },
   ]
   const usage = await plugin.auth.usage(async () => record("u-usage"))
   assert.equal(usage.balance, "279.4 算力")
@@ -209,7 +215,7 @@ test("签到：接口领到了 → claimed", async () => {
 })
 
 test("签到：流水已到账 → done，credit 取流水金额", async () => {
-  mock.state.grants = [{ title: "每日登录福利", amount: 50, ts: Date.now() - 600_000 }]
+  mock.state.grants = [{ title: "每日登录福利", amount: 50, ts: todayTs() }]
   const { plugin } = await pluginWith()
   const r = await plugin.auth.checkin(async () => record("u-ci2"), { id: "ima" })
   assert.equal(r.outcome, "done")

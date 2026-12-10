@@ -11,7 +11,7 @@ ima 没有公开 API 文档，这份文件记录的是**本仓库实现所依据
 | 扫码换 token | `POST /cgi-bin/auth_login/login` | `{client_info, account_type:2, code, auth_appid}` |
 | 模型目录 | `POST /cgi-bin/model_manage/get_models` | body `{}` 免费目录 / `{"scene":1}` Copilot 目录 |
 | 开会话 | `POST /cgi-bin/session_logic/init_session` | `session_id` 在**信封顶层**，不在 `data` 里 |
-| 问答（SSE） | `POST /cgi-bin/assistant/qa` | 一次只收一个 `question` 字符串 |
+| 问答（SSE） | POST /cgi-bin/assistant/qa | 一次只收一个 question 字符串；**服务端不记历史**：复用同一 session_id 再问，机器人答「搜不到之前的对话」。多轮上下文必须由客户端把最近几轮拼进 question（见 	ranscript / carryTurns） |
 | 算力余额 | `POST /cgi-bin/token_manager/get_balance` | 数字在**信封顶层** |
 | 收入/支出流水 | `POST /cgi-bin/token_manager/get_history` | `{tab:2, page_size:n}` |
 | 活动日历 | `POST /cgi-bin/daily_login_activity/get_activity_info` | 每天一行，带 `status` / `button` / `reward` |
@@ -39,7 +39,7 @@ user-agent:   okhttp/4.12.0                        ← ima 客户端自己的 UA
 | 41 | 登录过期 | 续期；续不动就报 `expired` |
 | 600001 | 会话被拒（也包括「服务繁忙」） | 同上，另外检查 cookie 是不是浏览器存储重建的那份 |
 | 5 / 51 | 会话失效 | 换新 session 重试一次 |
-| 3 | 短时间连问太多 | 429，让调用方退避 |
+| 3 | 短时间连问太多 | 429，错误体同时命中宿主 creditWords+brokeWords（failCredit 立即透传，不指数重试） |
 | 1411 | 该账号不能用这个模型 | 404 |
 | HTTP 403 | 客户端身份被拒（路由存在） | 不重试，如实说明 |
 

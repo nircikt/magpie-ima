@@ -33,7 +33,7 @@ p.foot { font-size: 11px; margin: 10px 0 0; }
 </style>
 </head>
 <body>
-  <h1>ima <span class="badge" id="ver">v1.0.6</span></h1>
+  <h1>ima <span class="badge" id="ver">v1.0.13</span></h1>
   <section><h2>提供方</h2><div class="value" id="provider">读取中…</div></section>
   <section><h2>最近额度</h2><div class="value" id="usage">读取中…</div></section>
   <section><h2>签到日历</h2><div class="value" id="checkin">读取中…</div></section>
@@ -47,9 +47,13 @@ p.foot { font-size: 11px; margin: 10px 0 0; }
     "use strict";
 
     // 与 package.json 的 version 同步（tests/page.test.mjs 会断言一致）
-    var VERSION = "1.0.6";
+    var VERSION = "1.0.13";
     // 统一话术：读不到 ≠ 没有。任何取数失败都落到这里。
     var UNREADABLE = "读不到";
+    // bridge.js 可能没加载/被沙箱挡掉：裸读全局 magpie 会抛 ReferenceError，
+    // async render 的 rejection 没人接 → 整页空白。缺桥时补一个空壳全局，
+    // 后面所有 magpie.* 读取都走 safe/降级，格子写「读不到」而不是留白。
+    if (typeof globalThis.magpie === "undefined") globalThis.magpie = {};
 
     var el = function (id) { return document.getElementById(id); };
     var put = function (id, value, cls) {
@@ -77,10 +81,17 @@ p.foot { font-size: 11px; margin: 10px 0 0; }
     var serviceValue = function () {
       return typeof magpie.service === "function" ? magpie.service() : magpie.service;
     };
+    // 桥断了也要把每个格子写成「读不到」，不留空白。
+    var unreadableAll = function () {
+      put("provider", UNREADABLE + "：宿主桥接", "unreadable");
+      put("usage", UNREADABLE + "：用量摘要", "unreadable");
+      put("checkin", UNREADABLE + "：签到日历", "unreadable");
+      put("service", UNREADABLE + "：宿主服务", "unreadable");
+    };
 
     async function render() {
       el("ver").textContent = "v" + VERSION;
-
+      try {
       // 主题与可见性只影响呈现，不触发任何取数或登录。
       await safe(readyValue, null);
       var theme = magpie.theme;
@@ -125,9 +136,9 @@ p.foot { font-size: 11px; margin: 10px 0 0; }
         put("usage", UNREADABLE + "：用量摘要", "unreadable");
         put("checkin", UNREADABLE + "：签到日历", "unreadable");
       } else {
-        var headline = usage.balance || usage.plan || null;
+        var headline = usage.error ? String(usage.error) : (usage.balance || usage.plan || null);
         put("usage", headline ? String(headline) : UNREADABLE + "：余额",
-          headline ? "" : "unreadable");
+          headline ? (usage.error ? "warn" : "") : "unreadable");
         var windows = Array.isArray(usage.windows) ? usage.windows : [];
         var sign = windows.find(function (w) { return /签到/.test(String(w && w.name || "")); });
         if (sign && sign.display) put("checkin", String(sign.display));
@@ -138,10 +149,14 @@ p.foot { font-size: 11px; margin: 10px 0 0; }
       var service = await safe(serviceValue, "");
       put("service", service ? "宿主服务已就绪（地址不展示）" : "本地面板，无需服务", "muted");
       if (opts) el("foot").textContent = "数据来自 magpie 宿主只读桥接；配置由宿主管理，本页不写入。";
+      } catch (err) {
+        unreadableAll();
+      }
     }
 
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", render);
-    else render();
+    var boot = function () { render().catch(unreadableAll); };
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+    else boot();
   })();
   </script>
 </body>

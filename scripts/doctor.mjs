@@ -95,7 +95,7 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     `种子 ${seedPresent.length} 个 · 客户端 profile ${profilePresent.length} 个${process.platform === "win32" ? "" : "（非 Windows 只能靠种子文件）"}`,
   )
 
-  // ② 解析出一份账号：种子优先，其次客户端
+  // ② 解析出一份账号：客户端 profile 优先，其次种子文件（旧种子可能是别人的账号）
   let account = null
   let from = ""
   try {

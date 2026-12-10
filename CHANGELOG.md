@@ -70,3 +70,87 @@
 - **状态页面子入口**：新增 `./page` 与 `ui.html`（pageinline 单文档，唯一外引是宿主 `_magpie/bridge.js`），`magpie.page` / `magpie.permissions` 按宿主契约声明；host part 起本地摘要服务（ACAO:* + per-start token），读不到统一显示「读不到」，不弹登录、不写配置。
 - **端口可设**：`pagePort` 作为 `magpie.options` 与 `magpie.page.service.option` 的单一真源，默认 3455；README 补工具与空闲超时说明。
 - **回归 88 → 96**：新增 tools 7 条、page 6 条、包契约 page/tools 2 条守卫；`npm test` 96/96，`npm run check` 22/22。
+
+## 1.0.7 — 2026-12-11
+
+全面自检第二批：宿主加载契约、跨账号隔离、错误分层与「读不到 ≠ 没有」。每项都带离线回归。
+
+- **P0 工具装机后不存在**：宿主入口查找只认主入口导出的函数，不解析 `exports["./tools"]` / `["./page"]`，也不启动 `magpie.page.service`。旧版三个只读工具与本地摘要服务在真实宿主里全不可达。现在 `index.mjs` 再导出 `ImaToolsPlugin`；移除宿主不会启动的 `page.service` 与 `pagePort` 选项，页面只走 bridge（`ui.html` 本来就不调该服务）。
+- **续期竞态**：`ensureFresh` 与 `auth.refresh` 共用同一把单飞锁（按账号 + 旧 refresh_token），并发只花一次 refresh_token；`auth.refresh` 不自行写回（宿主整体替换），`ensureFresh` 写回后才释放锁。
+- **跨账号串目录**：缓存/会话/单飞键改用 `accountKeyOf`（uid → access → refresh 兜底），无 uid 的两个账号不再共用同一份目录。
+- **首轮会话单飞**：同一 magpie 会话并发首问只 `initSession` 一次。
+- **死票重试**：问答 401 后只有续期真的换了 access 才重试一次，否则原样抛错，不拿死票硬撞。
+- **错误分层**：超时 → 504、busy/429 → 429 带 `Retry-After`、402 → 429、403/404 原样、5xx 透传；`ImaError` 区分 timeout/cancelled/network，取消不再被写成「网络不通」。
+- **空成功堵死**：信封缺 `code`、SSE 非 JSON 非 SSE 正文、聚合/流式零内容、FAILED/ERROR 业务码 0 无消息，一律抛形状错误，不再回 `content:""` + `stop`。
+- **看门狗与事件序**：只有真实内容事件续期；`data:` 先于 `event:` 到达也能正确归类；预 abort 立即停。
+- **carryTurns**：0/负数/空串 = 不带历史（旧代码会带全部）。
+- **模型目录**：同名同类型多条自定义模型不再互相覆盖（id 冲突递增后缀）；条目补顶层 `tool_call/toolcall/attachment/modalities`（契约 §P4.2 两处都要写）。
+- **签到**：「今日已签到」→ `done` 而非 `claimed`；失败只冷却 30s（旧版 30min 把当天签到报废）；网络/超时/取消不重放领取；金额已知时不再多读一次流水。
+- **额度/工具诚实化**：0 是有效余额；缺 `checkin_days` 不再写「已签 0 天」；流水读失败写「流水读不到」而非「今日尚未到账」；活动日历按日期标注时也能认出今天；本机导入优先客户端 profile 且先验一次，旧种子不再冒充当前账号。
+- **账号写回**：`recordOf` 保留顶层 `uid`，续期整体替换不抹身份。
+- **扫码登录**：轮询常驻状态机 + 每轮退避，过期/失败不再杀死循环，「换一张」后继续轮询；上游秒回错误不再打成请求洪水。
+- **page 摘要**：兼容网关 `{object,data:[…]}` 包裹（旧版 provider/quotas 恒 null）；网关请求加 5s 超时。
+- **回归 96 → 105**：新增 `tests/regression.test.mjs` 9 条；修掉 e2e/doctor 写死「1 小时前」流水在北京零点后落到昨天的假失败。`npm test` 105/105，`npm run check` 21/21。
+
+## 1.0.13 — 2026-12-11
+
+第五轮全面自检：确认并修复「换模型读不到上下文」的真 bug——429 错误体分类落进宿主指数重试放大器。
+
+- **现象（实测）**：换到 `ima/deepseek-v4.1-flash`、`ima/glm-5.3-flash` 等模型后「读不到上下文」。`routing/*.jsonl` 显示单请求被放大成 8 次上游重试：`tries[]` 连串 `429 fail=rate again=1000/2000/4000/8000/16000`，单请求 50–95s 挂死、反复打上游、最终失败——超时/取消后用户看到的就是「这个模型不回答、上下文用不上」。而 `ima/hy4*` 换模型上下文实测正常（T3/T4 均答「88」），上下文捎带机制与模型无关，失败根源是限流重试放大。
+- **根因（battle-tested A3 / contract §P3.3）**：magpie 网关按 429 错误体文案分类——只含 rate 词（无 credit 词）→ `failRate` → 指数退避重试；同时含 creditWords+brokeWords → `failCredit` → 立即透传。1.0.8/1.0.9 把 busy 措辞改成「纯限流」正好落进 failRate，把上游 0.5s 的 429 放大成 8 次重试。
+- **修复**：三处 busy 措辞（`index.mjs` 非流式 catch、`src/chat.mjs` 流式错误帧提示、`tools.mjs` `RATE_LIMITED`）改为同时命中 rate+credit+broke 词，并**明说「没有欠费/余额不足，无需充值」**——既落 `failCredit` 立即透传，又不会让 agent 把瞬时限流误读成欠费。`Retry-After` 保留（网关不看，但客户端要）。402 欠费分支不变。
+- **回归 141 → 146**：`tests/regression3.test.mjs`、`tests/regression4.test.mjs` 的措辞断言从「纯限流不含 credit」反转为「rate+credit+broke 必须同时命中 + 明说非欠费 + Retry-After」；新增 `tests/regression8.test.mjs` 5 条（code 3 / HTTP 429 落 failCredit、402 不变、流式帧同口径、tools 同口径）。`npm test` 146/146，`npm run check` 21/21。
+- **发布前自检又抓到一处配置漂移（BUG #169）**：1.0.11 把 `carryTurns` 默认提到 8 时只改了代码侧 `auth.options`，`package.json` 的 GUI 默认还停在 4 —— 宿主按 package.json 填值，实际生效 4，与代码默认各说各话。同步为 `default: "8"`，并新增包契约锁「package.json 与 auth.options 同名选项默认值必须一致（防配置漂移）」，两侧任何一处改默认不同步即红。回归 **146 → 147**，`npm test` 147/147，`npm run check` 21/21。
+- **发布通道**：新增 `.github/workflows/publish.yml`（tag `v*` → 校验 repository 与 tag/版本一致 → 跑测试 → `npm publish --provenance --access public`（NPM_TOKEN 或 OIDC）→ 建 GitHub Release），与 nircikt 其余插件同款。
+
+## 1.0.12 — 2026-12-11
+
+第七轮全面自检。确认并修复两处真 bug，均带离线回归。
+
+- **tools 不再把「秒级 expires」的有效账号判成死票**：`tools.mjs` 的 `usable()`/`expiresOf()` 读原始 `record.expires`，而秒→毫秒归一只在 `account.normalize`（1.0.10）里做。老记录/粘贴记录 `expires=7200`（秒）时被当成 1970 年过期，无 refresh 即判死票 → provider 明明能用，三个只读工具却回 401「ima 账号记录没有可用登录态」。改为优先用归一后的 `account.expires`，排序同口径；真死票（毫秒口径已过期且无 refresh）仍拒。
+- **面板缺桥时降级为「读不到」而不是整页空白**：`ui.html` 的 `render()` 裸读全局 `magpie`（theme/visible/options/read），`bridge.js` 没加载或被沙箱挡掉时抛 ReferenceError，async render 的 rejection 没人接 → 面板全白。现在缺桥先补空壳全局（`globalThis.magpie`），render 包 try/catch，启动 `render().catch(unreadableAll)`，任何异常都把 provider/usage/checkin/service 写成「读不到」；bridge 方法名与读权限名保持字面量不变（契约守卫继续生效）。
+- **长系统提示词/历史实测不拒收**：网关探针 baseline 86B、system 8k/20k/40k、system20k+8 条历史（32KB）全部 200 且答「收到」，耗时 6.6–9.2s，无上游长度拒绝；1.0.11 起每轮带 system+历史的体积增长在上游接受范围内。
+- **回归 135 → 141**：新增 `tests/regression7.test.mjs` 6 条（秒级 expires 的 probe/quota 应成功、真死票仍拒、无 magpie 全局降级、read 全拒降级、正常桥接显示已启用/余额且不泄漏服务 token）。`npm test` 141/141，`npm run check` 21/21。
+
+## 1.0.11 — 2026-12-11
+
+修「插件不知道上下文」：多轮对话第二轮起失忆。
+
+- **根因**：ima 的单问会话**服务端不记历史**。实测复用同一 `session_id` 再问「我让你记的数字是多少」，机器人答「我搜到的历史记录里，没有找到你让我记住某个数字的对话」。旧 `sendTurn` 只在「开新会话」时把 `transcript` 捎进问题，复用会话只发当前问题 → 第二轮起上下文全丢。
+- **修复**：复用会话也发 `opening`（`carried + instructions + question`），历史在前、当前问题在后；system 人设同样每轮带上。默认 `carryTurns` 从 4 提到 8（最近 4 组问答，每条截 2000 字），选项文案改为「每轮捎带的历史条数」，可在插件设置里调。
+- **回归 131 → 135**：新增 `tests/regression6.test.mjs` 4 条（复用会话第二轮带历史且只开一次 session、system 人设不丢、carryTurns=2 只带最近两条、默认 8 且 transcript 不含当前问题）。`npm test` 135/135，`npm run check` 21/21。
+- **装机实测**：重载后网关两轮对话（同一 `x-magpie-ima-session`）T1「请记住一个数字：42」→「已记住」，T2「我刚才让你记住的数字是多少」→ 正确答出 42（修复前答「搜不到」）。
+
+## 1.0.10 — 2026-12-11
+
+第五轮全面自检。确认并修复两处真 bug，均带离线回归。
+
+- **SSE 总超时不再掐断长回答**：`postSSE` 原来用 `AbortSignal.timeout(qa=10min)` 一路武装到 body 读完，超过 10 分钟的长回答会在流中途被 abort，`readImaStream` 抛裸 AbortError 还被 `handleChat` 误判成「用户取消」回 499。改为内部 AbortController + 定时器只管「连接 + 首包」：SSE 首包一到就 `clearTimeout`，body 空闲交给 `idleMs` 看门狗；非 SSE 分支的 body 读取仍受总超时保护；首包超时仍报 `timeout`（504 可重试），宿主取消仍报 cancelled。
+- **expires 单位归一**：`account.normalize` 原来把 `expires` 一律当 epoch 毫秒，粘贴/老记录给秒 epoch（1.76e9）或相对 TTL 秒（7200）时变成 1970 年，`recordOf` 写回宿主后宿主立刻判过期、反复触发续期；带 refresh 的账号则每次请求都进续期窗口空转。现在 <1e11 的值按秒 epoch（>1e9）或相对 TTL 秒归一成毫秒 epoch，与 `refreshToken` 的口径一致。
+- **回归 125 → 131**：新增 `tests/regression5.test.mjs` 6 条（SSE body 慢于总超时仍读完、首包超时仍 timeout、宿主取消不发上游、expires 秒/相对 TTL 归一、recordOf 写回未来毫秒、秒 expires 无 refresh 记录不被误报 401）。`npm test` 131/131，`npm run check` 21/21。
+
+## 1.0.9 — 2026-12-11
+
+第四轮全面自检。第三轮把「非流式 catch」的 busy 措辞改纯限流，但漏了同类灰区的另外两处，以及一个聚合路径不止损的效率 bug；本轮补齐并锁回归。
+
+- **流式错误帧 busy 提示改纯限流**：`streamOpenAI` 的 `fail()` 提示从「算力额度不足/请求过于频繁」改为「请求过于频繁，触发限流」。流式（`stream:true`）的错误帧此前仍带 credit 词，落宿主重试分类灰区；非流式已在 1.0.8 修好，流式漏改。
+- **tools `RATE_LIMITED` 文案改纯限流**：`wrapError` 的 busy 分支从「ima 算力不足或请求过于频繁」改为「ima 请求过于频繁，触发限流」，与 provider 侧口径一致，agent 不再把瞬时限流误读成欠费。
+- **`aggregateOpenAI` 判定失败立刻掐上游**：非流式聚合一旦收到 FAILED/INNER_EXCEPTION/ERROR/非零 COMPLETED，立即 abort 内部 reader 并把业务错误马上抛给调用方；旧实现只置 `failed` 标志却继续 `await` 剩余流，上游挂死时错误迟迟不返回、付费模型陪跑。内部 ctl 与宿主 signal 合并，止损 abort 不打断真实错误语义。
+- **清理 tools.mjs 死代码**：移除与 `src/activity.mjs` 重复且已无人调用的 `activityOf`/`rowsOf` 及随之无用的 `numOrNull`/`pickDayRows`/`normalizeDayRow`/`beijingDay`/`HISTORY_MAX_PAGE_SIZE` 导入，避免两套日历解析逻辑漂移。
+- **签到判定「读到了但还没领」≠「读取不到」**：`summarizeCheckin` 区分读失败与读成功——日历读成功且今日可领时说「今日福利可领但尚未领取」，读成功但无今天的可领行时说「活动日历没有今天的可领签到行」，只有 `ok:false` 才说读不到。旧版把正常的待领状态误报成「读取不到签到状态」（只读工具实测复现）。
+- **回归 118 → 125**：新增 `tests/regression4.test.mjs` 7 条（流式 busy 纯限流、流式 auth 仍标 expired、tools RATE_LIMITED 纯限流、聚合失败后上游挂死也立即返回、tools 死代码已移除、读到日历可领≠读不到、读失败才说读不到）。`npm test` 125/125，`npm run check` 21/21。
+
+## 1.0.8 — 2026-12-11
+
+第三轮全面自检（契约 / 功能完整性 / 效率 / 协议速度），子智能体分治审计后确认并修复。每项带离线回归。
+
+- **目录失败兜底标 `magpie.fellBack`**：全失败退回静态表时打 `Symbol.for("magpie.fellBack")`，宿主才会显示 `listError`、按失败 TTL 重试；局部成功（一套目录成、另一套败）不标，避免误伤。旧版静态表被宿主当真实目录展示并按成功 TTL 钉死。
+- **busy/429 错误体改纯限流措辞**：code 3 / HTTP 429 的回包去掉「额度不足」，只留「请求过于频繁 / 限流」，干净命中宿主 `failRate` 指数退避；402 保留「欠费」命中 `failCredit` 立即透传。旧文案同时含 credit 词与 rate 词，落在重试分类灰区。
+- **`magpie.summary` 改 `{en,zh}`**：契约 §2 要求双语对象（各 ≤300 字节），旧版纯字符串偏离形状。
+- **aside 窗口不再编造 `used:0`**：厂商没报占比就省略 `used`（宿主转 null、路由不读），与 tools 窗口对齐；旧版填 0 会被画成 0% 进度条。
+- **效率**：tools 的额度/签到改走 `readBalance/readActivity/readHistory` 共享缓存（与额度卡片同源，多面板不再各打一轮上游）；凭据文件按 mtime+size 记忆化，文件没变不重复同步读盘；SSE 同一事件只 `JSON.parse` 一次（doc 传给三个提取函数）；`req.clone().text()` 改 `req.text()` 省一份 body 复制。
+- **看门狗首字收紧**：连 THINKING 都没出的静默按 `idleMs` 的 40%（下限 15s）判死，上游「接了连接但不吐字」不用干等满 45s；收到任一内容事件后恢复全额。
+- **响应体 8MB 上限**：`postJson` / `postSSE` 非 SSE 分支流式累计字节，超上限或 `content-length` 声明超上限直接报形状错，代理回超大错误页不整块进内存；SSE 直通分支不受影响。
+- **缓存键带 token + 有界化**：余额/活动/流水/额度缓存键改 `uid|access`，同 uid 换坏票不复用旧票的成功结果（鉴权失败不被缓存掩盖）；按 uid 前缀失效覆盖 token 轮换；各缓存 FIFO 上限 64，签到 memo 只留今天+昨天，防长期运行单调增长。
+- **陈旧注释**：`login-local.mjs` 顶部 JSDoc 改为「profile 优先」（与实现一致）。
+- **回归 105 → 118**：新增 `tests/regression3.test.mjs` 13 条（fellBack 全失败/局部、三类错误措辞与宿主分类、aside 无 used、summary 形状、看门狗首字/全额、响应体上限、缓存键带 token、SSE 单解析）。`npm test` 118/118，`npm run check` 21/21。

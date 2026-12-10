@@ -46,6 +46,12 @@ function entry(id, name, thinking, { free, rate }) {
     // ima 的目录不下发上下文窗口。填 0 让宿主用它自己的模型库，
     // 写一个猜的数字会让 agent 提前压缩或超长报错。
     limit: { context: 0, output: 0 },
+    // 契约要求两处都写：config 静态读 tool_call，provider.models 读 toolcall。
+    // 只写 capabilities 会让宿主把能力当「没说」，静默退化为未知。
+    tool_call: false,
+    toolcall: false,
+    attachment: false,
+    modalities: { input: ["text"], output: ["text"] },
     capabilities: {
       temperature: false,
       reasoning: !!thinking,
@@ -97,8 +103,13 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
       const thinking = isThinkingName(rawName)
       const shown = !free && rate !== null ? `${rawName} ×${rate}` : rawName
 
-      let id = prefix + slug(rawName)
-      if (used.has(id)) id = `${id}-${type}`
+      const base = prefix + slug(rawName)
+      let id = base
+      if (used.has(id)) {
+        id = `${base}-${type}`
+        let n = 1
+        while (used.has(id)) id = `${base}-${type}-${++n}`
+      }
       used.add(id)
       models[id] = entry(id, shown, thinking, { free, rate })
       index.set(id, { id, name: shown, type, modelId, robot, thinking, free, rate })
@@ -112,8 +123,13 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
         const subKey = `${subType}:${subModelId}`
         if (seen.has(subKey)) continue
         seen.add(subKey)
-        let subId = `${prefix}${slug(rawName)}-think`
-        if (used.has(subId)) subId = `${subId}-${subType}`
+        const subBase = `${prefix}${slug(rawName)}-think`
+        let subId = subBase
+        if (used.has(subId)) {
+          subId = `${subBase}-${subType}`
+          let n = 1
+          while (used.has(subId)) subId = `${subBase}-${subType}-${++n}`
+        }
         used.add(subId)
         const subName = `${shown} Think`
         models[subId] = entry(subId, subName, true, { free, rate })

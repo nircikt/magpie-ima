@@ -27,14 +27,17 @@ const fmt = (n) => {
 }
 
 function aside(name, display, unit = "算力", extra = {}) {
-  return { name, used: 0, aside: true, display, unit, ...extra }
+  // 厂商没报 used 就省略（宿主转 null、路由不读）；填 0 会被当「已用尽」。
+  // aside:true 只作信息展示，不参与路由打分。
+  return { name, aside: true, display, unit, ...extra }
 }
 
 /**
  * @returns usage 形状：{ plan, user, balance, windows, signIn? } 或 { error }
  */
-export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
-  const key = String(account?.uid || account?.access || "").slice(0, 80)
+export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher } = {}) {
+  const doFetch = fetchImpl ?? fetcher
+  const key = `${String(account?.uid || "").slice(0, 40)}|${String(account?.access || "").slice(0, 40)}`
   const day = beijingDay(now)
   const hit = cache.get(key)
   if (hit && hit.day === day && now - hit.at < (hit.failed ? USAGE_FAIL_TTL_MS : USAGE_TTL_MS)) return hit.value
@@ -48,20 +51,26 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
   try {
     // 三个请求互不依赖，并发发出：串行是 3 次往返，并发是 1 次。
     const [balance, activity, history] = await Promise.all([
-      readBalance(account),
-      readActivity(account, { now }).catch(() => null),
-      readHistory(account).catch(() => null),
+      readBalance(account, { fetchImpl: doFetch }),
+      readActivity(account, { now, fetchImpl: doFetch }).catch(() => null),
+      readHistory(account, { fetchImpl: doFetch }).then(
+        (rows) => ({ ok: true, rows }),
+        (error) => ({ ok: false, error }),
+      ),
     ])
     let grants = []
     try {
-      if (history) grants = todayGrants(history, now)
+      if (history.ok) grants = todayGrants(history.rows, now)
     } catch {
       // 流水读不到只影响「今天到账了什么」，不影响余额
     }
 
     const windows = []
     const daily = dailyGrants(grants)
-    if (daily.length) {
+    if (!history.ok) {
+      // 读不到 ≠ 没到账。旧代码把失败当空数组，直接写「今日尚未到账」。
+      windows.push(aside("每日福利", "流水读不到（无法确认今日是否到账）"))
+    } else if (daily.length) {
       const credit = daily.reduce((n, g) => n + g.amount, 0)
       const at = new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" })
       windows.push(aside("每日福利", `今日已到账 +${fmt(credit)} 算力（${at}）`))
@@ -80,8 +89,10 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
     }
 
     if (activity?.ok && activity.days.length) {
-      // 真实日历（实测字段）：checkin_days = 已连签天数，today.button 直接是客户端会做的事
-      const parts = [`已签 ${fmt(activity.checkinDays)} 天`]
+      // 真实日历（实测字段）：checkin_days = 已连签天数，today.button 直接是客户端会做的事。
+      // 缺失时不要写「已签 0 天」——那是把「不知道」说成事实。
+      const parts = []
+      if (activity.checkinDays !== null) parts.push(`已签 ${fmt(activity.checkinDays)} 天`)
       const today = activity.today
       if (today) {
         if (isClaimed(today)) parts.push(`今日已领${today.reward ? ` ${today.rewardText || "+" + fmt(today.reward) + " 算力"}` : ""}`)
@@ -89,13 +100,13 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
         else parts.push(`今日「${today.button || "待解锁"}」`)
       }
       if (activity.totalRewardPoints > 0) parts.push(`累计 ${fmt(activity.totalRewardPoints)} 算力`)
-      windows.push(aside("签到日历", parts.join(" · "), "天"))
+      if (parts.length) windows.push(aside("签到日历", parts.join(" · "), "天"))
     }
 
     value = {
       plan: "个人",
       user: String(account?.uid || ""),
-      balance: `${fmt(balance.total)} ${balance.unit}`,
+      balance: balance.total === null ? "读不到" : `${fmt(balance.total)} ${balance.unit}`,
       windows,
       signIn: "kept",
     }
@@ -110,6 +121,7 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
 
   // 失败只记 5 秒：一次代理抖动不该让额度卡片一分钟都显示错误。
   cache.set(key, { at: now, day, failed, value })
+  while (cache.size > 64) cache.delete(cache.keys().next().value)
   return value
   })()
 
@@ -123,4 +135,10 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
 
 export function clearUsageCache() {
   cache.clear()
+}
+
+/** 续期只影响 token，不影响余额数值：按账号失效，别把其它账号的缓存也清掉。 */
+export function invalidateUsageCache(account) {
+  const prefix = `${String(account?.uid || "").slice(0, 40)}|`
+  for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k)
 }

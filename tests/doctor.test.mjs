@@ -22,7 +22,8 @@ process.env.MAGPIE_IMA_HOST = mock.url
 
 // 进程内导入：所有 EP 都指向 mock
 const { main } = await import("../scripts/doctor.mjs")
-const { SEED_FILE } = await import("../src/account.mjs")
+const { SEED_FILE, beijingMidnight } = await import("../src/account.mjs")
+const todayTs = () => Math.max(beijingMidnight() + 1000, Date.now() - 60_000)
 
 after(async () => {
   await mock.close()
@@ -80,7 +81,7 @@ test("没有登录态时给出可执行的下一步，退出码 1", async () => 
 test("有登录态时把登录态、目录、算力、流水、usage 全读出来", async () => {
   writeSeed()
   const { code, out } = await run({
-    grants: [{ title: "每日登录福利", amount: 50, ts: Date.now() - 600_000 }],
+    grants: [{ title: "每日登录福利", amount: 50, ts: todayTs() }],
     activityRows: [{ date: new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10), status: 4, button: "已领取", reward: 50 }],
   })
   assert.equal(code, 0, `异常输出：` + out)

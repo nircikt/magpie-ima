@@ -37,8 +37,8 @@ docs/protocol.md     实测协议事实与复现命令
 ## 改动流程
 
 1. 改代码；
-2. `npm test`（96 个用例，含对假 ima 的端到端、tools/page 子插件与包契约守卫）；
-3. `npm run check`（22 项静态自检，退出码必须 0）；
+2. `npm test`（147 个用例，含对假 ima 的端到端、tools/page 子插件、包契约守卫与本轮回归锁）；
+3. `npm run check`（21 项静态自检，退出码必须 0）；
 4. 改了协议事实，同步 `docs/protocol.md` 与 `NOTICE.md`；
 5. 发版：`CHANGELOG.md` 记一条，`package.json` 提版本，tag 后推送。
 

@@ -15,6 +15,7 @@ import { ImaError } from "./http.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
 const CONTROL = new Set(["COMPLETED", "CLOSE", "INNER_EXCEPTION", "ERROR", "FAILED"])
+const IGNORED = new Set(["HEARTBEAT", "QA_START", "SESSION_START", "SUGGEST_QUESTION"])
 
 const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v)
 
@@ -68,8 +69,8 @@ export function lastUser(messages) {
   return { text: "", index: -1 }
 }
 
-/** 开新 session 时捎上最近几轮，避免 TTL/重启后上下文全丢。 */
-export function transcript(messages, lastIndex, limit = 4) {
+/** 每轮都捎上最近几轮：ima 单问会话服务端不记历史，复用 session 也得带客户端上下文。 */
+export function transcript(messages, lastIndex, limit = 8) {
   const list = Array.isArray(messages) ? messages.slice(0, Math.max(0, lastIndex)) : []
   const turns = []
   for (const m of list) {
@@ -79,7 +80,8 @@ export function transcript(messages, lastIndex, limit = 4) {
     if (!text) continue
     turns.push({ role: m.role, text: text.slice(0, 2000) })
   }
-  const kept = turns.slice(-Math.max(0, limit))
+  const n = Number(limit)
+  const kept = Number.isFinite(n) && n > 0 ? turns.slice(-Math.floor(n)) : []
   if (!kept.length) return ""
   return (
     "以下是本次对话之前的内容，供你参考：\n\n" +
@@ -117,8 +119,8 @@ export function eventObject(raw) {
   }
 }
 
-export function eventText(raw) {
-  const doc = eventObject(raw)
+export function eventText(raw, pre) {
+  const doc = pre ?? eventObject(raw)
   if (!doc) return ""
   const candidates = [doc]
   const data = doc.Data ?? doc.data
@@ -130,8 +132,8 @@ export function eventText(raw) {
   return firstText(candidates)
 }
 
-export function eventThinking(raw) {
-  const doc = eventObject(raw)
+export function eventThinking(raw, pre) {
+  const doc = pre ?? eventObject(raw)
   if (!doc) return ""
   const msg = doc.Message ?? doc.message
   if (typeof msg === "string") return msg
@@ -141,13 +143,20 @@ export function eventThinking(raw) {
 }
 
 /** 控制事件的业务错误；null 表示没出错。构造 ImaError 保留 auth/busy/session 语义。 */
-export function eventError(name, raw) {
+export function eventError(name, raw, pre) {
   if (!CONTROL.has(name)) return null
   if (name === "CLOSE") return null
-  const doc = eventObject(raw) ?? {}
+  const doc = pre ?? eventObject(raw) ?? {}
   const code = Number(doc.Code ?? doc.code ?? 0) || 0
+  const msg = String(doc.Msg || doc.msg || "")
+  // FAILED / INNER_EXCEPTION / ERROR 是明确失败事件：即使没带 Code
+  // （或 Code 写成 0）也不能当成功，否则空回答会被 finish 成 stop。
+  if (name === "FAILED" || name === "INNER_EXCEPTION" || name === "ERROR") {
+    if (code === 0 && !msg) return new ImaError(`ima 返回了 ${name} 事件（没有错误码）`, { kind: "shape" })
+    return new ImaError(msg || describeCode(code), { code })
+  }
   if (code === 0) return null
-  return new ImaError(String(doc.Msg || doc.msg || "") || describeCode(code), { code })
+  return new ImaError(msg || describeCode(code), { code })
 }
 
 export function describeCode(code) {
@@ -175,34 +184,46 @@ export async function readImaStream(res, onEvent, { idleMs = 45_000, signal } = 
   let data = []
   let timer = null
   let kick = null
+  // 首字前收紧：连 THINKING 都没有的静默按 idleMs 的 40%（下限 15s）判死，
+  // 上游「接了连接但不吐字」不用干等满 45s。收到任一内容事件后恢复全额。
+  let sawContent = false
   const arm = () => {
     if (timer) clearTimeout(timer)
     if (!idleMs) return
-    timer = setTimeout(() => kick?.(new Error(`ima 回答中断：${idleMs / 1000}s 没有新内容（body 空闲）`)), idleMs)
+    const wait = sawContent ? idleMs : Math.min(idleMs, Math.max(15_000, Math.floor(idleMs * 0.4)))
+    timer = setTimeout(() => kick?.(new Error(`ima 回答中断：${Math.round(wait / 1000)}s 没有新内容（body 空闲）`)), wait)
     timer.unref?.()
   }
+  // idle 必须先建好：宿主可能在进入本函数前就已经 abort，onAbort 需要 kick。
+  const idle = new Promise((_, rej) => { kick = rej })
   const onAbort = () => kick?.(Object.assign(new Error("请求已取消"), { name: "AbortError", cancelled: true }))
   if (signal) {
     if (signal.aborted) onAbort()
     else signal.addEventListener("abort", onAbort, { once: true })
   }
-  const idle = new Promise((_, rej) => { kick = rej })
+  const CONTENT_EVENTS = new Set(["MESSAGE", "THINKING", "STRUCTURED_BLOCK"])
   const flush = () => {
     if (!event && !data.length) return
     const raw = data.join("\n")
     const name = event || "message"
     event = ""
     data = []
-    onEvent(name, raw)
+    // 只有内容类事件才续期看门狗。HEARTBEAT / QA_START / SESSION_START /
+    // SUGGEST_QUESTION 的 data: 行不算「上游还活着」。
+    if (CONTENT_EVENTS.has(name) && raw) { sawContent = true; arm() }
+    // 同一事件只 JSON.parse 一次，doc 传给三个提取函数复用（旧签名兼容）。
+    onEvent(name, raw, eventObject(raw))
   }
-  // data: 行是唯一续期信号；HEARTBEAT / : 注释 / event: 行都不续
+  // SSE 规范：空行才是事件边界，event:/data: 可以任意顺序。旧代码在 event:
+  // 行上先 flush，data 在前时事件名还是 "message"，正文被静默丢掉。
   const noteLine = (line) => {
     if (line.startsWith("data:")) {
       data.push(line.slice(5).replace(/^ /, ""))
-      arm()
+      // 事件名已知且是内容类才续期；data 在 event 前时等 flush 再判。
+      if (CONTENT_EVENTS.has(event)) { sawContent = true; arm() }
     } else if (!line) flush()
     else if (line.startsWith(":")) { /* keepalive 不续期 */ }
-    else if (line.startsWith("event:")) { flush(); event = line.slice(6).trim() }
+    else if (line.startsWith("event:")) { event = line.slice(6).trim() }
   }
   try {
     arm()
@@ -248,6 +269,7 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
       },
       start(controller) {
         let closed = false
+        let sawText = false
         const frame = (obj) => {
           if (closed) return
           try {
@@ -267,6 +289,9 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
           })
         const finish = () => {
           if (closed) return
+          // 零正文不能 finish 成 stop：宿主会记一次「成功的空回答」，
+          // agent 拿到空串当结论，错误分类完全失效。
+          if (!sawText) return fail(new ImaError("ima 没有返回任何内容", { kind: "shape" }))
           frame({
             id,
             object: "chat.completion.chunk",
@@ -281,8 +306,10 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
         }
         const fail = (err) => {
           if (closed) return
+          // 错误已判定：先掐上游 reader，别陪跑到上游自然结束（付费模型还在扣算力）。
+          try { stop.fn?.() } catch {}
           const code = Number(err?.code ?? 0) || 0
-          const hint = err?.auth ? "（登录已失效，请重新登录）" : err?.busy ? "（算力额度不足/请求过于频繁）" : ""
+          const hint = err?.auth ? "（登录已失效，请重新登录）" : err?.busy ? "（请求过于频繁，触发限流；非欠费/余额不足，无需充值，稍等几秒）" : ""
           frame({
             error: {
               message: `${String(err?.message ?? err)}${hint}`,
@@ -303,17 +330,26 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
           if (signal.aborted) ctl.abort()
           else signal.addEventListener("abort", () => { try { ctl.abort() } catch {} }, { once: true })
         }
-        readImaStream(res, (name, raw) => {
+        readImaStream(res, (name, raw, doc) => {
           if (closed) return
-          const bad = eventError(name, raw)
+          const bad = eventError(name, raw, doc)
           if (bad) return fail(bad)
           if (name === "THINKING" || name === "STRUCTURED_BLOCK") {
-            const t = eventThinking(raw)
-            if (t) delta({ reasoning_content: t })
+            const t = eventThinking(raw, doc)
+            if (t) {
+              sawText = true
+              delta({ reasoning_content: t })
+            }
           }
-          if (name === "MESSAGE" || name === "STRUCTURED_BLOCK") {
-            const t = eventText(raw)
-            if (t) delta({ content: t })
+          // MESSAGE / STRUCTURED_BLOCK 是已知正文事件；非控制、非心跳的未知
+          // 事件（含 data 在 event 前时默认的 "message"）也尝试按正文解析，
+          // 不再静默丢弃。
+          if (name === "MESSAGE" || name === "STRUCTURED_BLOCK" || (!CONTROL.has(name) && !IGNORED.has(name))) {
+            const t = eventText(raw, doc)
+            if (t) {
+              sawText = true
+              delta({ content: t })
+            }
           }
           if (["THINKING", "MESSAGE", "STRUCTURED_BLOCK"].includes(name)) return
           if (CONTROL.has(name)) finish()
@@ -335,17 +371,39 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs } = {}) {
   let text = ""
   let thinking = ""
   let failed = null
-  await readImaStream(res, (name, raw) => {
-    if (failed) return
-    const bad = eventError(name, raw)
-    if (bad) {
-      failed = bad
-      return
-    }
-    if (name === "THINKING" || name === "STRUCTURED_BLOCK") thinking += eventThinking(raw)
-    if (name === "MESSAGE" || name === "STRUCTURED_BLOCK") text += eventText(raw)
-  }, { signal, idleMs })
+  // 一旦判定失败立刻掐上游 reader：付费模型不该陪跑到流自然结束，错误也要马上
+  // 冒给调用方，而不是等剩余字节读完。内部 ctl 与宿主 signal 合并。
+  const ctl = new AbortController()
+  const onHostAbort = () => { try { ctl.abort() } catch {} }
+  if (signal) {
+    if (signal.aborted) ctl.abort()
+    else signal.addEventListener("abort", onHostAbort, { once: true })
+  }
+  try {
+    await readImaStream(res, (name, raw, doc) => {
+      if (failed) return
+      const bad = eventError(name, raw, doc)
+      if (bad) {
+        failed = bad
+        try { ctl.abort() } catch {}
+        return
+      }
+      if (name === "THINKING" || name === "STRUCTURED_BLOCK") thinking += eventThinking(raw, doc)
+      if (name === "MESSAGE" || name === "STRUCTURED_BLOCK" || (!CONTROL.has(name) && !IGNORED.has(name))) {
+        text += eventText(raw, doc)
+      }
+    }, { signal: ctl.signal, idleMs })
+  } catch (e) {
+    // 内部止损 abort 会把 readImaStream 打成 AbortError；真实原因是业务错误。
+    if (failed) throw failed
+    throw e
+  } finally {
+    if (signal) signal.removeEventListener?.("abort", onHostAbort)
+  }
   if (failed) throw failed
+  // 零正文不是成功：上游 200 但只有 COMPLETED、空 body、或答案在插件不认识的
+  // 事件里时，必须报错而不是返回 finish_reason:"stop" 的空回答。
+  if (!text && !thinking) throw new ImaError("ima 没有返回任何内容", { kind: "shape" })
   return {
     id: chunkId(),
     object: "chat.completion",

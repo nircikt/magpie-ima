@@ -114,14 +114,17 @@ export class ImaError extends Error {
     this.kind = kind
     this.auth = AUTH_CODES.has(this.code) || this.status === 401
     this.session = SESSION_CODES.has(this.code) || this.auth
-    this.busy = this.code === BUSY_CODE
+    // HTTP 429 是网关/边缘限流，不一定是 ima 的业务码 3；两者都要走 429 分支。
+    this.busy = this.code === BUSY_CODE || this.status === 429
     this.notAllowed = this.code === NOT_ALLOWED_CODE
     /** HTTP 403 且路由存在：服务端按客户端身份拒绝，重试没用。 */
     this.refused = this.status === 403
     /** 网络层没通（代理死了 / DNS / 超时）：重试可能好，和「登录失效」是两件事。 */
     this.network = kind === "network"
+    /** 上游超时：不是用户取消，映射 504 并允许宿主重试。 */
+    this.timeout = kind === "timeout"
     /** 值得再试一次的错误：网络、限流、上游 5xx。 */
-    this.retryable = this.network || this.busy || this.status >= 500
+    this.retryable = this.network || this.timeout || this.busy || this.status >= 500 || this.status === 429
   }
 }
 
@@ -153,7 +156,16 @@ function envelope(text, status, url) {
   if (!env || typeof env !== "object") {
     throw new ImaError(`ima: ${shortUrl(url)} 返回的不是 JSON（${truncate(text, 160)}）`, { status, kind: "shape" })
   }
-  const code = Number(env.code ?? env.Code ?? 0)
+  // 业务端点必须显式给 code。缺字段时旧的 `?? 0` 会把「系统繁忙」这类
+  // 无码错误当成成功，写端点（check_in / refresh）尤其危险。
+  const hasCode = Object.prototype.hasOwnProperty.call(env, "code") || Object.prototype.hasOwnProperty.call(env, "Code")
+  if (!hasCode || env.code == null && env.Code == null) {
+    throw new ImaError(`ima: ${shortUrl(url)} 返回的业务信封没有 code（${truncate(text, 160)}）`, { status, kind: "shape" })
+  }
+  const code = Number(env.code ?? env.Code)
+  if (!Number.isFinite(code)) {
+    throw new ImaError(`ima: ${shortUrl(url)} 的业务码不是数字（${truncate(text, 160)}）`, { status, kind: "shape" })
+  }
   if (code !== 0) {
     throw new ImaError(`ima: ${env.msg || env.Msg || `code ${code}`}（${code}）`, { code, status, kind: "biz" })
   }
@@ -161,6 +173,17 @@ function envelope(text, status, url) {
 }
 
 const shortUrl = (u) => String(u ?? "").replace(HOST, "")
+
+/** 上游 Retry-After 只取 1–60 秒，避免把异常头原样传给宿主。 */
+function retryAfterOf(res) {
+  const raw = res?.headers?.get?.("retry-after")
+  if (!raw) return 0
+  const sec = Number(raw)
+  if (Number.isFinite(sec) && sec > 0) return Math.min(60, Math.max(1, Math.ceil(sec)))
+  const at = Date.parse(raw)
+  if (Number.isFinite(at)) return Math.min(60, Math.max(1, Math.ceil((at - Date.now()) / 1000)))
+  return 0
+}
 
 const NET_HINTS = /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|UND_ERR|proxy|socket hang up|fetch failed/i
 
@@ -171,14 +194,20 @@ const NET_HINTS = /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUN
  * 和「令牌失效」；这里统一包成 kind: "network" 的 ImaError，并在消息里点明
  * 是网络/代理问题 —— 这样 magpie 只会把它当临时故障，不会把账号标成掉线。
  */
-async function send(url, init) {
+async function send(url, init, fetchImpl) {
+  const doFetch = typeof fetchImpl === "function" ? fetchImpl : fetch
   try {
-    return await fetch(url, init)
+    return await doFetch(url, init)
   } catch (e) {
+    // 上游超时与用户取消必须分开：超时是可重试的 504，取消才是 499。
+    // 把 TimeoutError 也标成 cancelled 会让用户被告知「你自己取消了」，
+    // 宿主也不会重试一个真实的上游卡死。
+    if (e?.name === "TimeoutError" || init?.signal?.reason?.name === "TimeoutError") {
+      throw new ImaError(`ima: ${shortUrl(url)} 请求超时`, { kind: "timeout" })
+    }
     // 用户/宿主取消：不是网络故障，更不能算登录失效（magpie 会忽略 cancelled）
-    if (e?.name === "AbortError" || e?.name === "TimeoutError" || init?.signal?.aborted) {
-      const why = e?.name === "TimeoutError" ? "请求超时" : "请求已取消"
-      throw Object.assign(new ImaError(`ima: ${shortUrl(url)} ${why}`, { kind: "abort" }), { cancelled: true, name: "AbortError" })
+    if (e?.name === "AbortError" || init?.signal?.aborted) {
+      throw Object.assign(new ImaError(`ima: ${shortUrl(url)} 请求已取消`, { kind: "abort" }), { cancelled: true, name: "AbortError" })
     }
     const cause = e?.cause?.code || e?.cause?.message || e?.code || e?.name || ""
     const why = String(e?.message || cause || "fetch failed")
@@ -215,6 +244,34 @@ function ensureNotAborted(url, signal) {
   })
 }
 
+// 响应体上限：代理回 10MB HTML 错误页时不能整块读进内存。SSE 直通分支不受影响。
+const MAX_BODY_BYTES = 8 * 1024 * 1024
+async function cappedText(res, url) {
+  const declared = Number(res.headers.get("content-length") ?? 0)
+  if (declared > MAX_BODY_BYTES) {
+    throw new ImaError(`ima: ${shortUrl(url)} 响应体过大（${declared} 字节）`, { kind: "shape", status: res.status })
+  }
+  if (!res.body?.getReader) return await res.text()
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let out = ""
+  let total = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > MAX_BODY_BYTES) {
+        throw new ImaError(`ima: ${shortUrl(url)} 响应体过大（超过 ${MAX_BODY_BYTES} 字节）`, { kind: "shape", status: res.status })
+      }
+      out += dec.decode(value, { stream: true })
+    }
+  } finally {
+    reader.cancel().catch(() => {})
+  }
+  return out + dec.decode()
+}
+
 export async function postJson(url, body, account, opts = {}) {
   ensureNotAborted(url, opts.signal)
   const res = await send(url, {
@@ -222,8 +279,8 @@ export async function postJson(url, body, account, opts = {}) {
     headers: headersFor(account, { accept: opts.accept, ua: opts.ua }),
     body: JSON.stringify(body ?? {}),
     signal: signalFor(opts.timeout ?? TIMEOUT.normal, opts.signal),
-  })
-  const text = await res.text()
+  }, opts.fetchImpl)
+  const text = await cappedText(res, url)
   if (!res.ok) {
     let code = res.status
     let msg = ""
@@ -234,11 +291,11 @@ export async function postJson(url, body, account, opts = {}) {
     } catch {
       msg = truncate(text)
     }
-    throw new ImaError(`ima: HTTP ${res.status} ${msg || truncate(text)}`.trim(), {
+    throw Object.assign(new ImaError(`ima: HTTP ${res.status} ${msg || truncate(text)}`.trim(), {
       code,
       status: res.status,
       kind: "http",
-    })
+    }), { retryAfter: retryAfterOf(res) })
   }
   return envelope(text, res.status, url)
 }
@@ -255,6 +312,11 @@ function envelopeToSSE(text, status, url) {
   const env = envelope(text, status, url) // code 非 0 → 抛 ImaError
   const answer = String(env?.answer ?? env?.text ?? env?.content ?? env?.data?.answer ?? env?.data?.text ?? env?.data?.content ?? "")
   const thinking = String(env?.thinking ?? env?.reasoning ?? env?.data?.thinking ?? env?.data?.reasoning ?? "")
+  // code 0 但没有正文不是「成功空回答」：这通常是上游过滤/形状漂移。
+  // 直接抛，让 handleChat 给出真实错误，而不是 200 + 空 finish。
+  if (!answer && !thinking) {
+    throw new ImaError("ima: 问答接口返回成功但没有正文", { status, kind: "shape" })
+  }
   const lines = []
   if (thinking) lines.push(`event: THINKING\ndata: ${JSON.stringify({ Message: thinking })}\n\n`)
   if (answer) lines.push(`event: MESSAGE\ndata: ${JSON.stringify({ Text: answer })}\n\n`)
@@ -268,32 +330,52 @@ function envelopeToSSE(text, status, url) {
 /** 一个 SSE POST。返回未读的 Response，事件由 chat.mjs 读。 */
 export async function postSSE(url, body, account, opts = {}) {
   ensureNotAborted(url, opts.signal)
-  const res = await send(url, {
-    method: "POST",
-    headers: headersFor(account, { sse: true, ua: opts.ua }),
-    body: JSON.stringify(body ?? {}),
-    signal: signalFor(opts.timeout ?? TIMEOUT.qa, opts.signal),
-  })
-  if (!res.ok) {
-    const text = await res.text().catch(() => "")
-    let code = res.status
-    try {
-      code = Number(JSON.parse(text)?.code ?? 0) || code
-    } catch {}
-    throw new ImaError(`ima: HTTP ${res.status} ${truncate(text)}`.trim(), { code, status: res.status, kind: "http" })
+  // 总超时只管「连接 + 首包」：SSE 一旦开始流式，body 空闲交给 chat.mjs 的 idleMs
+  // 看门狗。若让 AbortSignal.timeout 一直武装到 body 读完，超过 qa 的长回答会在流
+  // 中途被 abort，裸 AbortError 还会被上层误判成「用户取消」（499）。
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(new DOMException("ima: 请求超时", "TimeoutError")), opts.timeout ?? TIMEOUT.qa)
+  const signal = opts.signal
+    ? (typeof AbortSignal.any === "function" ? AbortSignal.any([opts.signal, ctl.signal]) : ctl.signal)
+    : ctl.signal
+  try {
+    const res = await send(url, {
+      method: "POST",
+      headers: headersFor(account, { sse: true, ua: opts.ua }),
+      body: JSON.stringify(body ?? {}),
+      signal,
+    }, opts.fetchImpl)
+    if (!res.ok) {
+      const text = await cappedText(res, url).catch(() => "")
+      let code = res.status
+      try {
+        code = Number(JSON.parse(text)?.code ?? 0) || code
+      } catch {}
+      throw Object.assign(new ImaError(`ima: HTTP ${res.status} ${truncate(text)}`.trim(), { code, status: res.status, kind: "http" }), {
+        retryAfter: retryAfterOf(res),
+      })
+    }
+    // 关键：200 也可能 body 是 JSON 业务信封（同栈其它端点已实测 code 41）。
+    // 按 content-type 分流：明确的 SSE 直接透传（绝不 peek/clone，否则会把流式
+    // 问答阻塞到流结束）；非 SSE 才读 body，首字符是 { 就过 envelope() 归一。
+    const contentType = String(res.headers.get("content-type") ?? "").toLowerCase()
+    if (contentType.includes("text/event-stream")) {
+      clearTimeout(timer) // 首包已到：撤掉总超时，长回答不再被中途掐断
+      return res
+    }
+    const text = await cappedText(res, url).catch(() => "")
+    if (/^\s*\{/.test(text)) return envelopeToSSE(text, res.status, url)
+    // 非 SSE、非 JSON：代理错误页 / 空 body / 纯文本。以前原样包回，读流看不到
+    // 任何 data: 行，最后被 finish 成「成功的空回答」。这里必须在入口报错。
+    throw new ImaError(
+      text.trim()
+        ? `ima: 问答接口返回了非 SSE 内容（${truncate(text, 160)}）`
+        : "ima: 问答接口返回了空响应",
+      { status: res.status, kind: "shape" },
+    )
+  } finally {
+    clearTimeout(timer)
   }
-  // 关键：200 也可能 body 是 JSON 业务信封（同栈其它端点已实测 code 41）。
-  // 按 content-type 分流：明确的 SSE 直接透传（绝不 peek/clone，否则会把流式
-  // 问答阻塞到流结束）；非 SSE 才读 body，首字符是 { 就过 envelope() 归一。
-  const contentType = String(res.headers.get("content-type") ?? "").toLowerCase()
-  if (contentType.includes("text/event-stream")) return res
-  const text = await res.text().catch(() => "")
-  if (/^\s*\{/.test(text)) return envelopeToSSE(text, res.status, url)
-  // 空 body 或纯文本：包回一个可见的 Response，让 chat.mjs 的 finish 有据可依
-  return new Response(text, {
-    status: res.status,
-    headers: { "content-type": contentType || "text/plain; charset=utf-8" },
-  })
 }
 
 export const _http = { TIMEOUT, truncate, shortUrl, envelope, send, isAuthFailure }

@@ -22,6 +22,7 @@ process.env.MAGPIE_IMA_HOST = mock.url
 const mod = await import("../tools.mjs")
 const { ImaToolsPlugin } = mod
 const { normalize, recordOf } = await import("../src/account.mjs")
+const { clearActivityCaches } = await import("../src/activity.mjs")
 
 const DIR = join(TEST_HOME, "auth")
 mkdirSync(DIR, { recursive: true })
@@ -58,7 +59,12 @@ function writeAuth(records) {
   writeFileSync(join(DIR, "plugin-auth.json"), JSON.stringify(records), "utf8")
 }
 
-const pluginFor = () => ImaToolsPlugin({ directory: DIR })
+// 每个用例前清掉跨用例共享的上游缓存：mock 状态在用例间会变，缓存不该把上一个
+// 用例的余额/日历/流水带给下一个用例（真实运行时按账号+token 键控，不受影响）。
+const pluginFor = () => {
+  clearActivityCaches()
+  return ImaToolsPlugin({ directory: DIR })
+}
 const callsSince = (n) => mock.state.calls.slice(n).map((c) => c.path)
 
 after(async () => {

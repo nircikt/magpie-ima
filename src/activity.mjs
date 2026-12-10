@@ -14,7 +14,7 @@
 // ⚠ SDK 拒绝第三方领取时服务端回 HTTP 403（路由存在但不许外部客户端），
 //   这种情况下重试与换 body 都没用，如实说明并把「去客户端点一下」写进消息。
 
-import { ACTIVITY_TTL_MS, HISTORY_MAX_PAGE_SIZE } from "./constants.mjs"
+import { ACTIVITY_FAIL_TTL_MS, ACTIVITY_TTL_MS, HISTORY_MAX_PAGE_SIZE } from "./constants.mjs"
 import { ImaError, postJson } from "./http.mjs"
 import { beijingDay, beijingMidnight } from "./account.mjs"
 import { EP } from "./constants.mjs"
@@ -24,22 +24,86 @@ const num = (v) => {
   return Number.isFinite(n) ? n : 0
 }
 
-const cache = new Map() // uid -> { at, value }
+/** 0 是有效数字；只有缺失/空串/非数字才返回 null。 */
+const numOrNull = (v) => {
+  if (v === undefined || v === null || v === "") return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
 
-/** 余额。数字在信封顶层，不在 data 里。 */
-export async function readBalance(account) {
-  const env = await postJson(EP.balance, {}, account, { timeout: 15_000 })
-  const display = num(env.display_amount)
-  const truncated = num(env.balance)
-  if (!env.display_amount && !env.balance && !env.display_activity_amount) {
+// 跨热重载共享：插件重载后日历仍在缓存里，clearActivityCache 也能清到旧实例。
+const STATE_KEY = Symbol.for("magpie:ima:activity-state")
+const state = (globalThis[STATE_KEY] ??= {
+  cache: new Map(),
+  balanceCache: new Map(), // uid/access -> { at, failed, value }
+  historyCache: new Map(), // uid/access|tab -> { at, failed, value }
+  balanceInflight: new Map(),
+  historyInflight: new Map(),
+  activityInflight: new Map(),
+})
+const { cache, balanceCache, historyCache, balanceInflight, historyInflight, activityInflight } = state
+// 缓存键必须带 token：同一 uid 换了一张坏票时，不能复用旧票的成功余额，
+// 否则鉴权失败被缓存掩盖。uid 前缀用于按账号整体失效（续期轮换 token 后旧键清掉）。
+const uidOf = (account) => String(account?.uid || "").slice(0, 40)
+const keyOf = (account) => `${uidOf(account)}|${String(account?.access || "").slice(0, 40)}`
+// 跨热重载缓存有界化：按插入序淘汰最旧，防多账号长期运行单调增长。
+const cap = (map, max = 64) => {
+  while (map.size > max) {
+    const k = map.keys().next().value
+    if (k === undefined) break
+    map.delete(k)
+  }
+}
+const BALANCE_TTL_MS = 60_000
+const BALANCE_FAIL_TTL_MS = 5_000
+const HISTORY_TTL_MS = 15_000
+const HISTORY_FAIL_TTL_MS = 5_000
+
+/** 余额。数字在信封顶层，不在 data 里。带 60s 缓存 + inflight，工具与额度卡片共用。 */
+export async function readBalance(account, { fetchImpl, now = Date.now(), signal } = {}) {
+  const key = keyOf(account)
+  const hit = balanceCache.get(key)
+  if (hit && now - hit.at < (hit.failed ? BALANCE_FAIL_TTL_MS : BALANCE_TTL_MS)) {
+    if (hit.failed) throw hit.error
+    return hit.value
+  }
+  const flying = balanceInflight.get(key)
+  if (flying) return flying
+  const job = (async () => {
+    try {
+      const value = await readBalanceUncached(account, { fetchImpl, signal })
+      balanceCache.set(key, { at: Date.now(), failed: false, value })
+      cap(balanceCache)
+      return value
+    } catch (e) {
+      balanceCache.set(key, { at: Date.now(), failed: true, error: e })
+      cap(balanceCache)
+      throw e
+    } finally {
+      if (balanceInflight.get(key) === job) balanceInflight.delete(key)
+    }
+  })()
+  balanceInflight.set(key, job)
+  return job
+}
+
+async function readBalanceUncached(account, { fetchImpl, signal } = {}) {
+  const env = await postJson(EP.balance, {}, account, { timeout: 15_000, fetchImpl, signal })
+  const display = numOrNull(env.display_amount)
+  const truncated = numOrNull(env.balance)
+  const activity = numOrNull(env.display_activity_amount)
+  const paid = numOrNull(env.display_paid_amount)
+  const cash = numOrNull(env.real_balance)
+  // 注意：0 是有效余额。旧守卫用 falsy 判断，把「0 算力」当成「接口没数字」。
+  if ([display, truncated, activity, paid, cash].every((n) => n === null)) {
     throw new ImaError("ima: 余额接口没有返回数字", { kind: "shape" })
   }
   return {
-    total: display || truncated,
-    totalExact: String(env.display_amount ?? env.balance ?? ""),
-    activity: num(env.display_activity_amount),
-    paid: num(env.display_paid_amount),
-    cash: num(env.real_balance),
+    total: display ?? truncated,
+    totalExact: String(display ?? truncated ?? ""),
+    activity: activity ?? 0,
+    paid: paid ?? 0,
+    cash: cash ?? 0,
     unit: "算力",
     infos: Array.isArray(env.balance_infos) ? env.balance_infos : [],
   }
@@ -102,61 +166,126 @@ export function normalizeDayRow(row) {
 }
 
 /** 活动日历。失败不抛给调用方 —— 它只是证据之一。 */
-export async function readActivity(account, { now = Date.now() } = {}) {
-  const key = String(account?.uid || account?.access || "").slice(0, 80)
+export async function readActivity(account, { now = Date.now(), fetchImpl, signal } = {}) {
+  const key = keyOf(account)
   const hit = cache.get(key)
-  if (hit && now - hit.at < ACTIVITY_TTL_MS) return hit.value
+  const ttl = hit?.value?.ok === false ? ACTIVITY_FAIL_TTL_MS : ACTIVITY_TTL_MS
+  if (hit && now - hit.at < ttl) return hit.value
+  const flying = activityInflight.get(key)
+  if (flying) return flying
 
-  let value
-  try {
-    const env = await postJson(EP.activityInfo, {}, account, { timeout: 15_000 })
-    const days = pickDayRows(env).map(normalizeDayRow)
-    const today = beijingDay(now)
-    value = {
-      ok: true,
-      days,
-      // 信封顶层的两个汇总（实测字段名）
-      checkinDays: num(env?.checkin_days ?? env?.checkinDays),
-      totalRewardPoints: num(env?.total_reward_points ?? env?.totalRewardPoints),
-      today: days.find((d) => d.day === "今日") || days.find((d) => d.day === today) || null,
-      // 「已领取」里也有「领取」两个字：先判已领，再判可领；满签奖励那行
-      // button 是「连续7天签到解锁」，带「解锁」，不算可领
-      claimable: days.filter(
-        (d) =>
-          !isClaimed(d) &&
-          (d.status === 3 || /待领|可领|去领/.test(d.button) || (/签到/.test(d.button) && !/解锁/.test(d.button))),
-      ),
-      claimed: days.filter(isClaimed),
-      raw: env,
+  const job = (async () => {
+    let value
+    try {
+      const env = await postJson(EP.activityInfo, {}, account, { timeout: 15_000, fetchImpl, signal })
+      const days = pickDayRows(env).map(normalizeDayRow)
+      const today = beijingDay(now)
+      value = {
+        ok: true,
+        days,
+        // 信封顶层的两个汇总（实测字段名）。缺失时保留 null：不能把「不知道」
+        // 写成「已签 0 天」。
+        checkinDays: numOrNull(env?.checkin_days ?? env?.checkinDays),
+        totalRewardPoints: numOrNull(env?.total_reward_points ?? env?.totalRewardPoints),
+        today: days.find((d) => d.day === "今日") || days.find((d) => d.day === today) || null,
+        // 「已领取」里也有「领取」两个字：先判已领，再判可领；满签奖励那行
+        // button 是「连续7天签到解锁」，带「解锁」，不算可领
+        claimable: days.filter(
+          (d) =>
+            !isClaimed(d) &&
+            (d.status === 3 || /待领|可领|去领/.test(d.button) || (/签到/.test(d.button) && !/解锁/.test(d.button))),
+        ),
+        claimed: days.filter(isClaimed),
+        raw: env,
+      }
+    } catch (e) {
+      value = { ok: false, days: [], today: null, claimable: [], claimed: [], error: String(e?.message ?? e) }
     }
-  } catch (e) {
-    value = { ok: false, days: [], today: null, claimable: [], claimed: [], error: String(e?.message ?? e) }
+    cache.set(key, { at: Date.now(), value })
+    cap(cache)
+    return value
+  })()
+  activityInflight.set(key, job)
+  try {
+    return await job
+  } finally {
+    if (activityInflight.get(key) === job) activityInflight.delete(key)
   }
-  cache.set(key, { at: now, value })
-  return value
 }
 
 export function clearActivityCache() {
   cache.clear()
 }
 
-/** 收入流水（tab=2）。第一页按时间倒序，够覆盖当天。 */
-export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAGE_SIZE, timeout = 15_000 } = {}) {
-  const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout })
-  const rows = env?.records ?? env?.data?.records ?? env?.list ?? env?.data?.list ?? []
-  return Array.isArray(rows) ? rows : []
+/** 收入流水（tab=2）。第一页按时间倒序，够覆盖当天。带 15s 缓存 + inflight。 */
+export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAGE_SIZE, timeout = 15_000, fetchImpl, now = Date.now(), signal } = {}) {
+  const key = `${keyOf(account)}|${tab}`
+  const hit = historyCache.get(key)
+  if (hit && now - hit.at < (hit.failed ? HISTORY_FAIL_TTL_MS : HISTORY_TTL_MS)) {
+    if (hit.failed) throw hit.error
+    return hit.value
+  }
+  const flying = historyInflight.get(key)
+  if (flying) return flying
+  const job = (async () => {
+    try {
+      const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout, fetchImpl, signal })
+      const rows = env?.records ?? env?.data?.records ?? env?.list ?? env?.data?.list ?? []
+      const value = Array.isArray(rows) ? rows : []
+      historyCache.set(key, { at: Date.now(), failed: false, value })
+      cap(historyCache)
+      return value
+    } catch (e) {
+      historyCache.set(key, { at: Date.now(), failed: true, error: e })
+      cap(historyCache)
+      throw e
+    } finally {
+      if (historyInflight.get(key) === job) historyInflight.delete(key)
+    }
+  })()
+  historyInflight.set(key, job)
+  return job
+}
+
+/** 领取成功后立刻让流水缓存失效，下一次复核能看到刚到账的福利。按 uid 前缀清，覆盖 token 轮换前后的键。 */
+export function invalidateHistoryCache(account) {
+  const prefix = `${uidOf(account)}|`
+  for (const k of historyCache.keys()) if (k.startsWith(prefix)) historyCache.delete(k)
+}
+export function invalidateActivityCache(account) {
+  const prefix = `${uidOf(account)}|`
+  for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k)
+}
+export function invalidateBalanceCache(account) {
+  const prefix = `${uidOf(account)}|`
+  for (const k of balanceCache.keys()) if (k.startsWith(prefix)) balanceCache.delete(k)
+}
+
+/** 测试隔离 / 全量重置：清掉三套缓存与在途请求。 */
+export function clearActivityCaches() {
+  cache.clear()
+  balanceCache.clear()
+  historyCache.clear()
+  activityInflight.clear()
+  balanceInflight.clear()
+  historyInflight.clear()
 }
 
 /** 今天的到账流水，按北京时间切日。 */
 export function todayGrants(rows, now = Date.now()) {
   const midnight = beijingMidnight(now)
   return (Array.isArray(rows) ? rows : [])
-    .map((r) => ({
-      title: String(r?.title ?? r?.name ?? r?.desc ?? ""),
-      amount: num(r?.amount ?? r?.token ?? r?.value),
-      ts: num(r?.ts ?? r?.time ?? r?.create_time),
-      raw: r,
-    }))
+    .map((r) => {
+      const rawTs = num(r?.ts ?? r?.time ?? r?.create_time)
+      // 流水时间可能是秒也可能是毫秒；统一成毫秒再和北京时间零点比。
+      const ts = rawTs > 0 && rawTs < 1e11 ? rawTs * 1000 : rawTs
+      return {
+        title: String(r?.title ?? r?.name ?? r?.desc ?? ""),
+        amount: num(r?.amount ?? r?.token ?? r?.value),
+        ts,
+        raw: r,
+      }
+    })
     .filter((r) => r.ts >= midnight)
 }
 
@@ -171,19 +300,35 @@ export const activityGrants = (grants) => grants.filter((g) => /活动|任务|�
  * 服务端只放官方客户端领。所以这里先打标准形状拿明确证据，被 403 时不再
  * 换 body 瞎试，如实说明去客户端点。
  */
-export async function claimDaily(account, { now = Date.now() } = {}) {
+export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) {
   const day = beijingDay(now)
   const bodies = [{ reward_type: 3 }, {}, { reward_type: 0 }, { day }]
   const tried = []
   for (const body of bodies) {
     try {
-      const env = await postJson(EP.checkIn, body, account, { timeout: 12_000 })
+      const env = await postJson(EP.checkIn, body, account, { timeout: 12_000, fetchImpl })
       const credit = num(env?.reward ?? env?.reward_amount ?? env?.token ?? env?.amount ?? env?.data?.reward ?? env?.data?.amount)
-      const msg = String(env?.msg ?? env?.Msg ?? "")
-      return { ok: true, credit, message: msg, body, env }
+      const msg = String(env?.msg ?? env?.Msg ?? env?.data?.msg ?? "")
+      // code 0 不等于「领到了」：ima 对重复签到也回 code 0 +「今日已签到」。
+      if (/已签|已领|重复|already/i.test(msg)) {
+        return { ok: false, already: true, credit, message: msg, body, env, tried }
+      }
+      // 只有明确到账数字或明确成功文案才算 claimed；否则换一档 body 继续取证。
+      if (credit > 0 || /成功|领取成功|签到成功/.test(msg) || env?.success === true || env?.data?.success === true) {
+        // 刚领到账：让流水/日历/余额缓存立刻失效，下一次复核读最新证据。
+        invalidateHistoryCache(account)
+        invalidateActivityCache(account)
+        invalidateBalanceCache(account)
+        return { ok: true, credit, message: msg, body, env, tried }
+      }
+      tried.push({ body, code: 0, status: 0, message: msg || "code 0 但没有确认到账" })
     } catch (e) {
       tried.push({ body, code: e?.code ?? 0, status: e?.status ?? 0, message: String(e?.message ?? e) })
       if (e instanceof ImaError && (e.auth || e.busy)) throw e
+      // 网络/超时/取消不重放：check_in 不是幂等端点，4 档 body 会变成 4 次领取。
+      if (e?.network || e?.timeout || e?.cancelled || e?.retryable) {
+        return { ok: false, network: !!e?.network, message: String(e?.message ?? e), tried }
+      }
       if (e?.refused) {
         return { ok: false, refused: true, tried, message: String(e?.message ?? e) }
       }
@@ -212,6 +357,14 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
     }
   }
 
+  if (claim?.already) {
+    return {
+      outcome: "done",
+      ...(num(claim.credit) > 0 ? { credit: num(claim.credit) } : {}),
+      message: `今日已签到${claim.message ? `（ima：${String(claim.message).slice(0, 80)}）` : ""}`,
+    }
+  }
+
   if (claim?.ok) {
     const credit = num(claim.credit)
     return {
@@ -229,9 +382,24 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
     return { outcome: "ineligible", message: "今天的签到窗口已关闭" }
   }
 
+  // 「读到了日历但今天还没领」≠「读取不到」：读失败才说读不到，读成功就如实说
+  // 可领/无可领行，否则只读工具会把一个正常的待领状态误报成读取失败。
+  const claimableToday =
+    !!today && !isClaimed(today) && !/解锁/.test(today.button) &&
+    (today.status === 3 || /待领|可领|去领|签到/.test(today.button))
   const reason = claim?.refused
     ? `ima 只允许官方客户端领取（服务端 403）${today?.reward ? `，日历显示今天可领 ${today.rewardText || today.reward + " 算力"}` : ""}；打开 ima 客户端点一次「签到」，本插件下次会在流水里复核到账`
-    : (claimError || claim?.message || activity?.error || "读取不到签到状态")
+    : claimError
+      ? claimError
+      : claim?.message
+        ? claim.message
+        : activity?.ok === false
+          ? (activity.error || "活动日历读不到")
+          : claimableToday || activity?.claimable?.length
+            ? "今日福利可领但尚未领取（本次未执行领取）"
+            : activity?.ok
+              ? "活动日历没有今天的可领签到行"
+              : "读取不到签到状态"
   return { outcome: "failed", message: `签到未完成：${String(reason).slice(0, 180)}` }
 }
 

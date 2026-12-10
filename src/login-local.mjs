@@ -140,15 +140,11 @@ export function seedPaths() {
 }
 
 /**
- * 找一个能用的本机登录态：种子文件 → ima 客户端 profile。
+ * 找一个能用的本机登录态：ima 客户端 profile → 种子文件（profile 优先，旧种子可能是别人的账号）。
  * @returns {object|null} 内部账号
  */
 export function importLocalLogin() {
-  for (const file of seedPaths()) {
-    if (!file || !existsSync(file)) continue
-    const state = normalize(readJson(file))
-    if (state) return { ...state, source: state.source || "seed:" + file }
-  }
+  // 客户端 profile 优先：用户以为导入的是客户端当前账号，旧种子可能早已是别人。
   for (const dir of profileDirs()) {
     const prefs = preferencesIn(dir)
     if (!prefs) continue
@@ -158,6 +154,11 @@ export function importLocalLogin() {
     } catch {
       /* 这个 profile 没登录或解不开，试下一个 */
     }
+  }
+  for (const file of seedPaths()) {
+    if (!file || !existsSync(file)) continue
+    const state = normalize(readJson(file))
+    if (state) return { ...state, source: state.source || "seed:" + file }
   }
   return null
 }
