@@ -135,6 +135,7 @@ export class ImaError extends Error {
  */
 export function isAuthFailure(err) {
   if (!err) return false
+  if (err.cancelled || err.kind === "abort") return false
   if (err instanceof ImaError) return err.auth
   if (err.network) return false
   const code = Number(err.code)
@@ -174,6 +175,11 @@ async function send(url, init) {
   try {
     return await fetch(url, init)
   } catch (e) {
+    // 用户/宿主取消：不是网络故障，更不能算登录失效（magpie 会忽略 cancelled）
+    if (e?.name === "AbortError" || e?.name === "TimeoutError" || init?.signal?.aborted) {
+      const why = e?.name === "TimeoutError" ? "请求超时" : "请求已取消"
+      throw Object.assign(new ImaError(`ima: ${shortUrl(url)} ${why}`, { kind: "abort" }), { cancelled: true, name: "AbortError" })
+    }
     const cause = e?.cause?.code || e?.cause?.message || e?.code || e?.name || ""
     const why = String(e?.message || cause || "fetch failed")
     const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || ""
@@ -192,12 +198,30 @@ async function send(url, init) {
  * @param {object} account
  * @param {{timeout?: number, accept?: string, ua?: string}} [opts]
  */
+/** 宿主 signal + 自身超时合并；宿主已经 abort 时立刻失败，不发上游。 */
+function signalFor(timeoutMs, signal) {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (!signal) return timeout
+  if (signal.aborted) return signal
+  return typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout
+}
+
+/** 已取消就不发上游：省一次无意义往返，也避免把取消误报成网络故障。 */
+function ensureNotAborted(url, signal) {
+  if (!signal?.aborted) return
+  throw Object.assign(new ImaError(`ima: ${shortUrl(url)} 请求已取消`, { kind: "abort" }), {
+    cancelled: true,
+    name: "AbortError",
+  })
+}
+
 export async function postJson(url, body, account, opts = {}) {
+  ensureNotAborted(url, opts.signal)
   const res = await send(url, {
     method: "POST",
     headers: headersFor(account, { accept: opts.accept, ua: opts.ua }),
     body: JSON.stringify(body ?? {}),
-    signal: AbortSignal.timeout(opts.timeout ?? TIMEOUT.normal),
+    signal: signalFor(opts.timeout ?? TIMEOUT.normal, opts.signal),
   })
   const text = await res.text()
   if (!res.ok) {
@@ -219,13 +243,36 @@ export async function postJson(url, body, account, opts = {}) {
   return envelope(text, res.status, url)
 }
 
+/**
+ * 把一个 HTTP 200 的 JSON 业务信封归一成 SSE 流。
+ *
+ * ima 的 QA 端点在真机上可能回 `200 + {"code":41,"msg":…}`（不是 text/event-stream），
+ * 见 tests/mock-ima.mjs 的注释。若把这种响应当 SSE 直接交给 chat.mjs，空流会被
+ * finish 成「成功但没内容」——技能 §4/A1 的头号灾难。这里复用 envelope() 解业务码，
+ * 非 0 直接抛 ImaError（保留 auth/busy/session 语义），0 才包成一条 MESSAGE 事件。
+ */
+function envelopeToSSE(text, status, url) {
+  const env = envelope(text, status, url) // code 非 0 → 抛 ImaError
+  const answer = String(env?.answer ?? env?.text ?? env?.content ?? env?.data?.answer ?? env?.data?.text ?? env?.data?.content ?? "")
+  const thinking = String(env?.thinking ?? env?.reasoning ?? env?.data?.thinking ?? env?.data?.reasoning ?? "")
+  const lines = []
+  if (thinking) lines.push(`event: THINKING\ndata: ${JSON.stringify({ Message: thinking })}\n\n`)
+  if (answer) lines.push(`event: MESSAGE\ndata: ${JSON.stringify({ Text: answer })}\n\n`)
+  lines.push(`event: COMPLETED\ndata: ${JSON.stringify({ Code: 0 })}\n\n`)
+  return new Response(lines.join(""), {
+    status: 200,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  })
+}
+
 /** 一个 SSE POST。返回未读的 Response，事件由 chat.mjs 读。 */
 export async function postSSE(url, body, account, opts = {}) {
+  ensureNotAborted(url, opts.signal)
   const res = await send(url, {
     method: "POST",
     headers: headersFor(account, { sse: true, ua: opts.ua }),
     body: JSON.stringify(body ?? {}),
-    signal: AbortSignal.timeout(opts.timeout ?? TIMEOUT.qa),
+    signal: signalFor(opts.timeout ?? TIMEOUT.qa, opts.signal),
   })
   if (!res.ok) {
     const text = await res.text().catch(() => "")
@@ -235,7 +282,18 @@ export async function postSSE(url, body, account, opts = {}) {
     } catch {}
     throw new ImaError(`ima: HTTP ${res.status} ${truncate(text)}`.trim(), { code, status: res.status, kind: "http" })
   }
-  return res
+  // 关键：200 也可能 body 是 JSON 业务信封（同栈其它端点已实测 code 41）。
+  // 按 content-type 分流：明确的 SSE 直接透传（绝不 peek/clone，否则会把流式
+  // 问答阻塞到流结束）；非 SSE 才读 body，首字符是 { 就过 envelope() 归一。
+  const contentType = String(res.headers.get("content-type") ?? "").toLowerCase()
+  if (contentType.includes("text/event-stream")) return res
+  const text = await res.text().catch(() => "")
+  if (/^\s*\{/.test(text)) return envelopeToSSE(text, res.status, url)
+  // 空 body 或纯文本：包回一个可见的 Response，让 chat.mjs 的 finish 有据可依
+  return new Response(text, {
+    status: res.status,
+    headers: { "content-type": contentType || "text/plain; charset=utf-8" },
+  })
 }
 
 export const _http = { TIMEOUT, truncate, shortUrl, envelope, send, isAuthFailure }

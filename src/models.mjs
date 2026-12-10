@@ -52,8 +52,11 @@ function entry(id, name, thinking, { free, rate }) {
       // ima 的问答接口一次只收一个字符串，没有工具通道。
       toolcall: false,
       attachment: false,
-      input: { text: true, image: false },
-      output: { text: true },
+      // 五类都要显式写：宿主对 output:{text:true} 判为「没说」
+      // （inputSaid/outputsSaid 要求至少两类或有 false），
+      // 于是仍按“未知”处理；写明 false 才是真的把能力说清楚。
+      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      output: { text: true, image: false, audio: false, video: false, pdf: false },
     },
     ...(free ? { free: true } : {}),
     ...(!free && rate !== null ? { rate } : {}),

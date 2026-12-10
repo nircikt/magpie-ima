@@ -6,6 +6,9 @@
 
 ```
 index.mjs            九个钩子的装配处，只做编排
+tools.mjs            只读 tools 子入口：额度 / 签到状态 / 登录探测
+page.mjs             page 页面插件的 host part（本地摘要服务）
+ui.html              page 页面插件的单文档面板（bridge 通信）
 src/constants.mjs    域名、端点、客户端指纹、兜底模型表
 src/http.mjs         cookie 拼装、bkn、信封解析、UA、ImaError
 src/account.mjs      账号 ↔ magpie 账号记录、种子文件、北京时间
@@ -34,7 +37,7 @@ docs/protocol.md     实测协议事实与复现命令
 ## 改动流程
 
 1. 改代码；
-2. `npm test`（40 个用例，含对假 ima 的端到端）；
+2. `npm test`（96 个用例，含对假 ima 的端到端、tools/page 子插件与包契约守卫）；
 3. `npm run check`（22 项静态自检，退出码必须 0）；
 4. 改了协议事实，同步 `docs/protocol.md` 与 `NOTICE.md`；
 5. 发版：`CHANGELOG.md` 记一条，`package.json` 提版本，tag 后推送。

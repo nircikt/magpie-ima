@@ -19,6 +19,7 @@ import {
   ACTIVITY_TTL_MS,
   BASE,
   CATALOG_TTL_MS,
+  CATALOG_FAIL_TTL_MS,
   CLIENT_VERSION,
   COPILOT_PREFIX,
   HOST,
@@ -63,10 +64,17 @@ const AUTH_SKEW_MS = 10 * 60_000
 const CLAIM_COOLDOWN_MS = 30 * 60_000
 
 // ─── 进程内状态 ──────────────────────────────────────────────────────────────
-const sessions = new Map() // `${uid}|${robot}|${conv}` → { id, turns, at }
-const refreshing = new Map() // `${uid}|${refresh}` → Promise<account>
-const catalogs = new Map() // uid → { at, models, index }
-const claiming = new Map() // `${uid}|${day}` → { at, result }
+// 宿主热重载插件时会重新 import 本文件；把状态挂在 globalThis，重载后目录/会话/
+// 单飞仍在，避免同一时刻两套实例各拉一轮上游（尤其刷新 token 会轮换）。
+const STATE_KEY = Symbol.for("magpie:ima:provider-state")
+const state = (globalThis[STATE_KEY] ??= {
+  sessions: new Map(), // `${uid}|${robot}|${conv}` → { id, turns, at }
+  refreshing: new Map(), // `${uid}|${refresh}` → Promise<account>
+  catalogs: new Map(), // uid → { at, failed?, models, index }
+  inflight: new Map(), // `catalog:<uid>` → Promise（并发合并）
+  claiming: new Map(), // `${uid}|${day}` → { at, result }
+})
+const { sessions, refreshing, catalogs, inflight, claiming } = state
 
 function putSession(key, entry) {
   sessions.set(key, { ...entry, at: Date.now() })
@@ -178,38 +186,56 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
     }
   }
 
-  /** 目录：两个 scene 各拉一次，任一失败就用已经拿到的；全失败用兜底表。 */
+  /**
+   * 目录：两个 scene 各拉一次，任一失败就用已经拿到的；全失败用兜底表。
+   *
+   * inflight 去重：模型列表页/对话页会并发问同一个账号，不去重就会对每个
+   * 并发各打两次上游（4 并发 = 8 次 get_models，理想是 2 次）。
+   * 失败用短 TTL：拿不到目录不是「没有模型」，10 分钟内不再重试只会一直
+   * 显示兜底表，30s 后重试才是对的。
+   */
   const ensureCatalog = async (account, { force = false } = {}) => {
     const uid = String(account?.uid || "")
     const hit = catalogs.get(uid)
-    if (!force && hit && Date.now() - hit.at < CATALOG_TTL_MS) return hit
-    const includeCopilot = option("includeCopilot", true) !== false
+    const ttl = hit?.failed ? CATALOG_FAIL_TTL_MS : CATALOG_TTL_MS
+    if (!force && hit && Date.now() - hit.at < ttl) return hit
+    const flying = inflight.get(`catalog:${uid}`)
+    if (flying && !force) return await flying
 
-    const [kb, copilot] = await Promise.all([
-      readModels(account, {}).catch((e) => {
-        log(`免费目录拉取失败：${e?.message ?? e}`, "warn")
-        return []
-      }),
-      includeCopilot
-        ? readModels(account, { scene: 1 }).catch(() => [])
-        : Promise.resolve([]),
-    ])
+    const job = (async () => {
+      const includeCopilot = option("includeCopilot", true) !== false
+      const [kb, copilot] = await Promise.all([
+        readModels(account, {}).catch((e) => {
+          log(`免费目录拉取失败：${e?.message ?? e}`, "warn")
+          return []
+        }),
+        includeCopilot
+          ? readModels(account, { scene: 1 }).catch(() => [])
+          : Promise.resolve([]),
+      ])
 
-    const built = buildCatalog(kb, copilot, { includeCopilot })
-    const value = Object.keys(built.models).length
-      ? { at: Date.now(), models: built.models, index: built.index }
-      : { at: Date.now(), models: staticModels().models, index: staticModels().index }
-    catalogs.set(uid, value)
-    if (Object.keys(built.models).length) {
-      log(`目录：${Object.keys(built.models).length} 个模型（Copilot ${copilot.length} 条原始行）`)
+      const built = buildCatalog(kb, copilot, { includeCopilot })
+      const got = Object.keys(built.models).length
+      const value = got
+        ? { at: Date.now(), models: built.models, index: built.index }
+        : { at: Date.now(), failed: true, models: staticModels().models, index: staticModels().index }
+      catalogs.set(uid, value)
+      if (got) log(`目录：${got} 个模型（Copilot ${copilot.length} 条原始行）`)
+      else log("目录拉取失败：这次只用兜底模型表，30s 后重试", "warn")
+      return value
+    })()
+    inflight.set(`catalog:${uid}`, job)
+    try {
+      return await job
+    } finally {
+      inflight.delete(`catalog:${uid}`)
     }
-    return value
   }
 
   // ── 一轮对话 ───────────────────────────────────────────────────────────────
   const sendTurn = async (
     account,
-    { model, question, conv, instructions, carried },
+    { model, question, conv, instructions, carried, signal },
     { depth = 0, save = true } = {},
   ) => {
     const key = sessionKeyOf(account, model.robot, conv)
@@ -220,24 +246,26 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
     try {
       let res
       if (!entry) {
-        const id = await initSession(account, { name: question, robot: model.robot })
-        res = await ask(account, { sessionId: id, question: opening, model })
+        const id = await initSession(account, { name: question, robot: model.robot, signal })
+        res = await ask(account, { sessionId: id, question: opening, model, signal })
         putSession(key, { id, turns: 0 })
       } else {
-        res = await ask(account, { sessionId: entry.id, question, model })
+        res = await ask(account, { sessionId: entry.id, question, model, signal })
       }
       const cur = sessions.get(key)
       if (cur) cur.turns += 1
       return res
     } catch (e) {
+      // 用户取消：绝不重试（重发＝让上游再跑一遍、付费模型再扣一次）
+      if (e?.cancelled || e?.name === "AbortError" || signal?.aborted) throw e
       if (!(e instanceof ImaError) || depth >= 2) throw e
       if (e.auth) {
         const next = await ensureFresh({ ...account, expires: 0 }, { save })
-        return await sendTurn(next, { model, question, conv, instructions, carried }, { depth: depth + 1, save })
+        return await sendTurn(next, { model, question, conv, instructions, carried, signal }, { depth: depth + 1, save })
       }
       if (e.session) {
         sessions.delete(key)
-        return await sendTurn(account, { model, question, conv, instructions, carried }, { depth: depth + 1, save })
+        return await sendTurn(account, { model, question, conv, instructions, carried, signal }, { depth: depth + 1, save })
       }
       throw e
     }
@@ -252,7 +280,7 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
     }
   }
 
-  const handleChat = async (getAuth, { headers: rawHeaders, body }) => {
+  const handleChat = async (getAuth, { headers: rawHeaders, body, signal }) => {
     let account
     try {
       account = accountOf(await getAuth())
@@ -260,6 +288,7 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
       return errorResponse(401, `ima 读取登录态失败：${e?.message ?? e}`, { signIn: "expired" })
     }
     if (!account?.access) return errorResponse(401, "ima 未登录：先在 magpie 里点登录", { signIn: "expired" })
+    if (signal?.aborted) return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
 
     try {
       account = await ensureFresh(account)
@@ -274,8 +303,13 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
       return errorResponse(400, "ima: 这个请求不是 chat.completions 形状")
     }
 
-    await ensureCatalog(account)
-    const model = modelOf(account, chat.model)
+    // 先按已有缓存/兜底表解析模型；解析不到才拉目录。这样冷启动的第一轮
+    // 对话不会平白多背一次目录往返（原来无条件 await 一次，常见情况纯浪费）。
+    let model = modelOf(account, chat.model)
+    if (!model) {
+      await ensureCatalog(account).catch(() => null)
+      model = modelOf(account, chat.model)
+    }
     if (!model) return errorResponse(404, `ima: 没有模型 ${String(chat?.model ?? "")}`)
 
     const { text, index } = lastUser(chat.messages)
@@ -288,19 +322,30 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
     const carried = transcript(chat.messages, index, option("carryTurns", SESSION_CARRY_TURNS))
 
     try {
-      const res = await sendTurn(account, { model, question: text, conv, instructions, carried })
+      const toolSignal = signal
+      const idleMs = Number(option("bodyIdleMs", 45_000)) || 45_000
+      const res = await sendTurn(account, { model, question: text, conv, instructions, carried, signal: toolSignal })
       const modelId = String(chat.model).replace(new RegExp(`^${PROVIDER}/`), "")
       if (chat.stream === false) {
-        const data = await aggregateOpenAI(res, modelId)
+        const data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs })
         return new Response(JSON.stringify(data), { headers: { "content-type": "application/json; charset=utf-8" } })
       }
-      return streamOpenAI(res, modelId)
+      return streamOpenAI(res, modelId, { signal: toolSignal, idleMs })
     } catch (e) {
+      if (e?.cancelled || e?.name === "AbortError" || signal?.aborted) {
+        return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
+      }
       if (e instanceof ImaError && e.auth) {
         return errorResponse(401, `ima 登录被拒：${e.message}`, { signIn: "expired" })
       }
       if (e instanceof ImaError && e.busy) {
-        return errorResponse(429, e.message, { signIn: "kept" })
+        return errorResponse(429, `ima: 算力额度不足/请求过于频繁（${e.message}），请稍后重试`, {
+          signIn: "kept",
+          retryAfter: 5,
+        })
+      }
+      if (e instanceof ImaError && e.notAllowed) {
+        return errorResponse(404, `ima: 这个账号不能用这个模型（${e.message}）`, { signIn: "kept" })
       }
       return errorResponse(502, `ima: ${e?.message ?? e}`, { signIn: "kept" })
     }
@@ -481,6 +526,12 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
           description: "（默认 4391）被占用会自动换随机端口。",
           default: 4391,
         },
+        {
+          key: "bodyIdleMs",
+          label: "回答空闲超时（毫秒）",
+          description: "（默认 45000）流式回答里多久没有新内容就判定中断。只有真实内容算续期，心跳不算。",
+          default: 45000,
+        },
       ],
 
       /** magpie 定时续期用；返回的 access 必须是插件自己的 JSON 记录。 */
@@ -512,7 +563,9 @@ export const ImaPlugin = async ({ client, magpie } = {}) => {
             const headers = new Headers(init?.headers ?? req?.headers ?? {})
             let body = init?.body
             if (body == null && req) body = await req.clone().text()
-            return await handleChat(getAuth, { headers, body })
+            // 宿主取消信号必须一路透到上游：不然用户点了停止，ima 还在生成（付费模型照样扣算力）
+            const signal = init?.signal ?? req?.signal ?? undefined
+            return await handleChat(getAuth, { headers, body, signal })
           },
         }
       },

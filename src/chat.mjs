@@ -11,6 +11,7 @@
 // ima 不返回 token 用量，所以 usage 一律写 0 —— 绝不按字符数编。
 
 import { randomBytes } from "node:crypto"
+import { ImaError } from "./http.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
 const CONTROL = new Set(["COMPLETED", "CLOSE", "INNER_EXCEPTION", "ERROR", "FAILED"])
@@ -139,14 +140,14 @@ export function eventThinking(raw) {
   return typeof tm?.Message === "string" ? tm.Message : ""
 }
 
-/** 控制事件的业务错误；null 表示没出错。 */
+/** 控制事件的业务错误；null 表示没出错。构造 ImaError 保留 auth/busy/session 语义。 */
 export function eventError(name, raw) {
   if (!CONTROL.has(name)) return null
   if (name === "CLOSE") return null
   const doc = eventObject(raw) ?? {}
   const code = Number(doc.Code ?? doc.code ?? 0) || 0
   if (code === 0) return null
-  return { code, message: String(doc.Msg || doc.msg || "") || describeCode(code) }
+  return new ImaError(String(doc.Msg || doc.msg || "") || describeCode(code), { code })
 }
 
 export function describeCode(code) {
@@ -158,14 +159,34 @@ export function describeCode(code) {
   return `ima 返回 code ${code}`
 }
 
-/** 逐事件读 ima 的 SSE。 */
-export async function readImaStream(res, onEvent) {
+/**
+ * 逐事件读 ima 的 SSE。
+ *
+ * idleMs：body 空闲看门狗 —— 只认真实 `data:` 行续期，`HEARTBEAT`/`: keepalive`
+ * 注释不续期。首字节后上游挂死时不能等满 10 分钟的 fetch timeout。
+ * signal：宿主取消时立刻停 reader，别让上游继续跑（Copilot 计费模型直接省钱）。
+ */
+export async function readImaStream(res, onEvent, { idleMs = 45_000, signal } = {}) {
   const reader = res.body?.getReader()
   if (!reader) throw new Error("ima 的回答没有 body")
   const dec = new TextDecoder()
   let buf = ""
   let event = ""
   let data = []
+  let timer = null
+  let kick = null
+  const arm = () => {
+    if (timer) clearTimeout(timer)
+    if (!idleMs) return
+    timer = setTimeout(() => kick?.(new Error(`ima 回答中断：${idleMs / 1000}s 没有新内容（body 空闲）`)), idleMs)
+    timer.unref?.()
+  }
+  const onAbort = () => kick?.(Object.assign(new Error("请求已取消"), { name: "AbortError", cancelled: true }))
+  if (signal) {
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+  }
+  const idle = new Promise((_, rej) => { kick = rej })
   const flush = () => {
     if (!event && !data.length) return
     const raw = data.join("\n")
@@ -174,27 +195,34 @@ export async function readImaStream(res, onEvent) {
     data = []
     onEvent(name, raw)
   }
+  // data: 行是唯一续期信号；HEARTBEAT / : 注释 / event: 行都不续
+  const noteLine = (line) => {
+    if (line.startsWith("data:")) {
+      data.push(line.slice(5).replace(/^ /, ""))
+      arm()
+    } else if (!line) flush()
+    else if (line.startsWith(":")) { /* keepalive 不续期 */ }
+    else if (line.startsWith("event:")) { flush(); event = line.slice(6).trim() }
+  }
   try {
+    arm()
     for (;;) {
-      const { value, done } = await reader.read()
+      const { value, done } = await Promise.race([reader.read(), idle])
       if (done) break
       buf += dec.decode(value, { stream: true })
       let i
       while ((i = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, i).replace(/\r$/, "")
         buf = buf.slice(i + 1)
-        if (!line) flush()
-        else if (line.startsWith(":")) continue
-        else if (line.startsWith("event:")) {
-          flush()
-          event = line.slice(6).trim()
-        } else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""))
+        noteLine(line)
       }
     }
     buf += dec.decode()
-    if (buf.startsWith("data:")) data.push(buf.slice(5).replace(/^ /, ""))
+    if (buf.startsWith("data:")) noteLine(buf)
     flush()
   } finally {
+    if (timer) clearTimeout(timer)
+    if (signal) signal.removeEventListener?.("abort", onAbort)
     reader.cancel().catch(() => {})
   }
 }
@@ -207,17 +235,27 @@ const chunkId = () => "chatcmpl-" + randomBytes(12).toString("hex")
  * finish 必须**先**发带 finish_reason:"stop" 的帧再关流，否则客户端会报
  * "Stream ended without finish_reason"。
  */
-export function streamOpenAI(res, modelId) {
+export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
   const id = chunkId()
   const created = Math.floor(Date.now() / 1000)
   const enc = new TextEncoder()
+  // 消费者断开/取消时把上游 reader 也停掉，别让 ima 继续生成（付费模型直接省钱）
+  const stop = { fn: null }
   return new Response(
     new ReadableStream({
+      cancel(reason) {
+        try { stop.fn?.(reason) } catch {}
+      },
       start(controller) {
         let closed = false
         const frame = (obj) => {
           if (closed) return
-          controller.enqueue(enc.encode("data: " + JSON.stringify(obj) + "\n\n"))
+          try {
+            controller.enqueue(enc.encode("data: " + JSON.stringify(obj) + "\n\n"))
+          } catch {
+            // 下游已取消：标记关闭，别再 enqueue，也别让异常冒到上游读取循环
+            closed = true
+          }
         }
         const delta = (d) =>
           frame({
@@ -238,20 +276,37 @@ export function streamOpenAI(res, modelId) {
             usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
           })
           closed = true
-          controller.enqueue(enc.encode("data: [DONE]\n\n"))
-          controller.close()
+          try { controller.enqueue(enc.encode("data: [DONE]\n\n")) } catch {}
+          try { controller.close() } catch {}
         }
         const fail = (err) => {
           if (closed) return
-          frame({ error: { message: String(err?.message ?? err), type: "api_error", code: null } })
+          const code = Number(err?.code ?? 0) || 0
+          const hint = err?.auth ? "（登录已失效，请重新登录）" : err?.busy ? "（算力额度不足/请求过于频繁）" : ""
+          frame({
+            error: {
+              message: `${String(err?.message ?? err)}${hint}`,
+              type: "api_error",
+              code: code || null,
+              ...(err?.auth ? { signIn: "expired" } : {}),
+            },
+          })
           closed = true
-          controller.close()
+          try { controller.enqueue(enc.encode("data: [DONE]\n\n")) } catch {}
+          try { controller.close() } catch {}
         }
         delta({ role: "assistant" })
+        // 内部取消控制器：下游 cancel()/宿主 signal/空闲看门狗 都能立刻掐断上游读取
+        const ctl = new AbortController()
+        stop.fn = () => { try { ctl.abort() } catch {} }
+        if (signal) {
+          if (signal.aborted) ctl.abort()
+          else signal.addEventListener("abort", () => { try { ctl.abort() } catch {} }, { once: true })
+        }
         readImaStream(res, (name, raw) => {
           if (closed) return
           const bad = eventError(name, raw)
-          if (bad) return fail(new Error(bad.message))
+          if (bad) return fail(bad)
           if (name === "THINKING" || name === "STRUCTURED_BLOCK") {
             const t = eventThinking(raw)
             if (t) delta({ reasoning_content: t })
@@ -262,7 +317,7 @@ export function streamOpenAI(res, modelId) {
           }
           if (["THINKING", "MESSAGE", "STRUCTURED_BLOCK"].includes(name)) return
           if (CONTROL.has(name)) finish()
-        }).then(finish, fail)
+        }, { signal: ctl.signal, idleMs }).then(finish, fail)
       },
     }),
     {
@@ -276,7 +331,7 @@ export function streamOpenAI(res, modelId) {
 }
 
 /** 非流式：同一个流读完拼成 chat.completion。 */
-export async function aggregateOpenAI(res, modelId) {
+export async function aggregateOpenAI(res, modelId, { signal, idleMs } = {}) {
   let text = ""
   let thinking = ""
   let failed = null
@@ -284,12 +339,12 @@ export async function aggregateOpenAI(res, modelId) {
     if (failed) return
     const bad = eventError(name, raw)
     if (bad) {
-      failed = new Error(bad.message)
+      failed = bad
       return
     }
     if (name === "THINKING" || name === "STRUCTURED_BLOCK") thinking += eventThinking(raw)
     if (name === "MESSAGE" || name === "STRUCTURED_BLOCK") text += eventText(raw)
-  })
+  }, { signal, idleMs })
   if (failed) throw failed
   return {
     id: chunkId(),
@@ -307,9 +362,10 @@ export async function aggregateOpenAI(res, modelId) {
   }
 }
 
-export function errorResponse(status, message, { signIn } = {}) {
+export function errorResponse(status, message, { signIn, retryAfter } = {}) {
   const headers = { "content-type": "application/json; charset=utf-8" }
   if (signIn) headers["X-Magpie-Sign-In"] = signIn
+  if (retryAfter) headers["Retry-After"] = String(retryAfter)
   return new Response(
     JSON.stringify({ error: { message: String(message ?? "ima 请求失败"), type: "api_error", code: null } }),
     { status, headers },

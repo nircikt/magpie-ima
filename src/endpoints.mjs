@@ -15,12 +15,12 @@ export async function readModels(account, body = {}, { timeout = 20_000 } = {}) 
 }
 
 /** 开一个会话。robot 决定是知识库问答（10000）还是 Copilot（15）。 */
-export async function initSession(account, { name = "", robot = 10_000, msgsLimit = 20 } = {}) {
+export async function initSession(account, { name = "", robot = 10_000, msgsLimit = 20, signal } = {}) {
   const env = await postJson(
     EP.initSession,
     { env_info: { interact_type: 2, robot_type: robot }, name: String(name).trim().slice(0, 50) || "新对话", msgs_limit: msgsLimit },
     account,
-    { timeout: 15_000 },
+    { timeout: 15_000, signal },
   )
   // session_id 在信封顶层，不在 data 里；读错位置就是「code 0 却没有 session_id」
   const id = String(env.session_id || env.sessionId || env.data?.session_id || "")
@@ -29,7 +29,7 @@ export async function initSession(account, { name = "", robot = 10_000, msgsLimi
 }
 
 /** 一问一答（SSE）。model 是 { type, modelId, robot }。 */
-export async function ask(account, { sessionId, question, model }) {
+export async function ask(account, { sessionId, question, model, signal }) {
   const robot = Number(model?.robot ?? 10_000)
   const body = {
     session_id: sessionId,
@@ -46,7 +46,7 @@ export async function ask(account, { sessionId, question, model }) {
     // Copilot 的客户端会带这两项；带空的与不带等价，但带上更接近官方请求
     ...(robot === 15 ? { history_info: {}, client_tools: [] } : {}),
   }
-  return await postSSE(EP.qa, body, account)
+  return await postSSE(EP.qa, body, account, { signal })
 }
 
 /**

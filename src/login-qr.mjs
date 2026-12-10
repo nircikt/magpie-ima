@@ -228,8 +228,20 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
   const sessions = new Map()
   const sid = randomUUID()
 
-  const state = { ...(await startQr()), phase: "waiting", result: null, error: null, phaseAt: Date.now() }
+  // 二维码要外网拿，但 authorize() 必须立刻返回（宿主会卡在登录 UI 上）。
+  // 所以先起本地页，二维码在后台拿；页面 /q/qr 自己等这一份。
+  const state = { qr: "", expiresAt: 0, phase: "waiting", result: null, error: null, phaseAt: Date.now() }
   sessions.set(sid, state)
+
+  const fetchQr = async (s) => {
+    try {
+      Object.assign(s, await startQr(), { phase: "waiting", result: null, error: null, phaseAt: Date.now() })
+    } catch (e) {
+      s.error = `二维码拿不到：${e?.message ?? e}`
+      s.phase = "error"
+    }
+  }
+  let ready = fetchQr(state)
 
   const server = createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1")
@@ -243,7 +255,10 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" })
       return res.end(s ? PAGE(sid) : DEAD)
     }
-    if (u.pathname === "/q/qr") return json(s ? { qr: s.qr, expiresAt: s.expiresAt } : { dead: true })
+    if (u.pathname === "/q/qr") {
+      if (s && !s.qr) await ready
+      return json(s ? { qr: s.qr, expiresAt: s.expiresAt, error: s.phase === "error" ? s.error : undefined } : { dead: true })
+    }
     if (u.pathname === "/q/poll") {
       if (!s) return json({ status: "dead" })
       if (s.result) return json({ status: "success" })
@@ -255,7 +270,9 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
     if (u.pathname === "/q/refresh" && req.method === "POST") {
       if (!s) return json({ ok: false, error: "会话已失效" })
       try {
-        Object.assign(s, await startQr(), { phase: "waiting", result: null, error: null, phaseAt: Date.now() })
+        ready = fetchQr(s)
+        await ready
+        if (s.phase === "error") return json({ ok: false, error: s.error })
         return json({ ok: true })
       } catch (e) {
         return json({ ok: false, error: String(e?.message ?? e) })
@@ -290,6 +307,13 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
     while (!stopped) {
       const s = sessions.get(sid)
       if (!s || s.result) return
+      if (s.phase === "error") return
+      if (!s.uuid) {
+        // 二维码还没到：等后台那一份，别空转轮询
+        await ready
+        if (s.phase === "error") return
+        continue
+      }
       if (Date.now() - s.phaseAt > QR_TTL_MS && !s.refreshing) {
         s.phase = "expired"
         return
@@ -332,6 +356,7 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
       if (!s) return { ok: false, error: "扫码会话已结束，请重新点登录" }
       if (s.result) return { ok: true, account: s.result }
       if (s.error) return { ok: false, error: s.error }
+      if (s.phase === "error") return { ok: false, error: s.error || "二维码拿不到" }
       if (s.phase === "cancelled") return { ok: false, error: "手机上取消了登录" }
       if (s.phase === "expired") return { ok: false, error: "二维码已过期，请重新点登录" }
       await new Promise((r) => setTimeout(r, 700))

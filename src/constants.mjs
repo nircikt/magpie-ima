@@ -71,7 +71,13 @@ export const SESSION_TTL_MS = 30 * 60 * 1000
 export const SESSION_ROTATE_TURNS = 60
 export const SESSION_CARRY_TURNS = 4
 export const CATALOG_TTL_MS = 10 * 60 * 1000
+// 目录没拉到（网络/代理抖动）不该按 10 分钟算“已缓存”：30s 后重试，
+// 否则模型列表会一直停在兜底表上。
+export const CATALOG_FAIL_TTL_MS = 30 * 1000
 export const USAGE_TTL_MS = 60 * 1000
+// 额度失败只短暂记住：连续打开额度面板时不必每次都打三个请求，但也不能
+// 让一次抖动糊一分钟。
+export const USAGE_FAIL_TTL_MS = 5 * 1000
 export const ACTIVITY_TTL_MS = 5 * 60 * 1000
 export const REFRESH_LEAD_MS = 10 * 60 * 1000
 export const TOKEN_TTL_SECONDS = 7200

@@ -52,7 +52,7 @@ check-in   read the ledger first, try to claim, then report what actually happen
 ### Diagnostics
 - `npm run doctor` — sign-in state, both catalogs, balance, activity calendar, today's ledger, the usage card; `--checkin` also claims.
 - `npm run check` — static self-check (hook shapes, User-Agent, model fields, outcome values, credential leaks).
-- `npm test` — 40 cases against a local fake ima.
+- `npm test` — 96 cases against a local fake ima.
 
 ## Install
 
@@ -71,10 +71,22 @@ Then **login → WeChat QR**, scan, confirm. Pick `hy3` or `deepseek-v4.1-flash`
 | Try to claim on check-in | on | off = read-only reporting |
 | Turns carried into a new session | 4 | context kept across session rotation |
 | QR page port | 4391 | random port if taken |
+| Answer idle timeout (ms) | 45000 | error out when upstream only sends heartbeats |
+| Status panel port | 3455 | local service port for the ima status panel |
+
+## Tools
+
+The chat models still declare `toolcall: false` — ima's Q&A endpoint has no tool channel. A separate tools sub-entry ships with the package:
+
+- `ima_quota` — balance, activity credit, paid credit and today's reward summary;
+- `ima_checkin_status` — read-only check-in state, never claims;
+- `ima_probe` — validates the sign-in via the balance endpoint only; no chat request and no credit spent.
+
+All three read the same magpie account pool, forward `ctx.abort`, and return structured errors instead of calling a missing quota "zero". The plugin also ships a read-only status panel (`ui.html`, port 3455, set `pagePort` to change it); it talks only through the host bridge with `usage:summary` / `providers:list` permissions.
 
 ## Boundaries
 
-- **Tools**: ima's Q&A endpoint takes a single question string and has no tool channel, so every model declares `toolcall: false`.
+- **Tools**: ima's Q&A endpoint takes a single question string and has no tool channel, so every model declares `toolcall: false`. Read-only capabilities are exposed by the separate tools sub-entry above.
 - **Images**: not supported (`attachment: false`).
 - **Context window**: ima does not publish one; the plugin writes 0 and lets the host use its own table.
 - **Check-in**: ima's claim endpoint is client-only (403 from outside). The plugin still tries and reports exactly what happened; the reward itself is granted server-side and the ledger proves it.

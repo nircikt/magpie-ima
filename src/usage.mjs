@@ -7,11 +7,18 @@
 //
 // 三个数字各自独立：活动算力用完不影响付费算力，反过来也一样，所以分开列。
 
-import { USAGE_TTL_MS } from "./constants.mjs"
+import { USAGE_FAIL_TTL_MS, USAGE_TTL_MS } from "./constants.mjs"
 import { beijingDay } from "./account.mjs"
 import { activityGrants, dailyGrants, isClaimed, readActivity, readBalance, readHistory, todayGrants } from "./activity.mjs"
 
-const cache = new Map() // uid -> { at, day, value }
+// 跨热重载共享：插件重载会重新 import 本文件，但同一账号的额度仍在缓存里；
+// inflight 把「四个面板同时问」合并成一份上游请求（3 个端点 = 3 次，不是 12 次）。
+const STATE_KEY = Symbol.for("magpie:ima:usage-state")
+const state = (globalThis[STATE_KEY] ??= {
+  cache: new Map(), // uid -> { at, day, failed, value }
+  inflight: new Map(), // uid -> Promise<usage>
+})
+const { cache, inflight } = state
 
 const fmt = (n) => {
   const v = Number(n)
@@ -30,15 +37,24 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
   const key = String(account?.uid || account?.access || "").slice(0, 80)
   const day = beijingDay(now)
   const hit = cache.get(key)
-  if (hit && hit.day === day && now - hit.at < USAGE_TTL_MS) return hit.value
+  if (hit && hit.day === day && now - hit.at < (hit.failed ? USAGE_FAIL_TTL_MS : USAGE_TTL_MS)) return hit.value
 
-  let value
+  const flying = inflight.get(key)
+  if (flying) return flying
+
+  const job = (async () => {
+    let value
+    let failed = false
   try {
-    const balance = await readBalance(account)
-    const activity = await readActivity(account, { now }).catch(() => null)
+    // 三个请求互不依赖，并发发出：串行是 3 次往返，并发是 1 次。
+    const [balance, activity, history] = await Promise.all([
+      readBalance(account),
+      readActivity(account, { now }).catch(() => null),
+      readHistory(account).catch(() => null),
+    ])
     let grants = []
     try {
-      grants = todayGrants(await readHistory(account), now)
+      if (history) grants = todayGrants(history, now)
     } catch {
       // 流水读不到只影响「今天到账了什么」，不影响余额
     }
@@ -84,6 +100,7 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
       signIn: "kept",
     }
   } catch (e) {
+    failed = true
     value = {
       error: String(e?.message ?? e).slice(0, 240),
       windows: [],
@@ -91,8 +108,17 @@ export async function readUsage(account, { now = Date.now(), fetcher } = {}) {
     }
   }
 
-  cache.set(key, { at: now, day, value })
+  // 失败只记 5 秒：一次代理抖动不该让额度卡片一分钟都显示错误。
+  cache.set(key, { at: now, day, failed, value })
   return value
+  })()
+
+  inflight.set(key, job)
+  try {
+    return await job
+  } finally {
+    if (inflight.get(key) === job) inflight.delete(key)
+  }
 }
 
 export function clearUsageCache() {

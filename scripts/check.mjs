@@ -148,7 +148,7 @@ if (missing.length) fail("README 覆盖", `缺「${missing.join(" / ")}」`)
 else ok("README 覆盖", sections.join(" / "))
 
 // 汇报
-console.log("magpie-ima-plus · check\n")
+console.log("magpie-ima（ima）· check\n")
 for (const p of passes) console.log(`  ok   ${p}`)
 if (problems.length) {
   console.log("")
