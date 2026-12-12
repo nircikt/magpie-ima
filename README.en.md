@@ -52,7 +52,7 @@ check-in   read the ledger first, try to claim, then report what actually happen
 ### Diagnostics
 - `npm run doctor` — sign-in state, both catalogs, balance, activity calendar, today's ledger, the usage card; `--checkin` also claims.
 - `npm run check` — static self-check (hook shapes, User-Agent, model fields, outcome values, credential leaks).
-- `npm test` — 147 cases against a local fake ima.
+- `npm test` — 138 cases against a local fake ima.
 
 ## Install
 
@@ -81,7 +81,7 @@ The chat models still declare `toolcall: false` — ima's Q&A endpoint has no to
 - `ima_checkin_status` — read-only check-in state, never claims;
 - `ima_probe` — validates the sign-in via the balance endpoint only; no chat request and no credit spent.
 
-All three read the same magpie account pool, forward `ctx.abort`, and return structured errors instead of calling a missing quota "zero". The tools factory is re-exported from the main entry because the host only loads functions exported there. The plugin also ships a read-only status panel (`ui.html`); it talks only through the host bridge with `usage:summary` / `providers:list` permissions and needs no local service port.
+All three read the same magpie account pool, forward `ctx.abort`, and return structured errors instead of calling a missing quota "zero". The tools factory is re-exported from the main entry because the host only loads functions exported there. Since 1.0.14 the read-only status panel (`ui.html` / the "ima 状态" card) is removed; use the `ima_quota` / `ima_checkin_status` tools instead.
 
 ## Boundaries
 

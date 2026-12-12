@@ -1,19 +1,16 @@
 {
   "name": "magpie-ima",
-  "version": "1.0.13",
-  "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动面板、每日福利签到。",
+  "version": "1.0.14",
+  "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。",
   "type": "module",
   "main": "index.mjs",
   "exports": {
     ".": "./index.mjs",
-    "./tools": "./tools.mjs",
-    "./page": "./page.mjs"
+    "./tools": "./tools.mjs"
   },
   "files": [
     "index.mjs",
     "tools.mjs",
-    "page.mjs",
-    "ui.html",
     "src",
     "scripts",
     "README.md",
@@ -47,16 +44,11 @@
   "magpie": {
     "name": "ima",
     "summary": {
-      "en": "ima (Tencent ima.copilot): QR login, free & Copilot models, quota/activity panels, daily check-in.",
-      "zh": "ima（腾讯 ima.copilot）：扫码登录、免费与 Copilot 模型、算力与活动面板、每日福利签到。"
+      "en": "ima (Tencent ima.copilot): QR login, free & Copilot models, quota/activity queries, daily check-in.",
+      "zh": "ima（腾讯 ima.copilot）：扫码登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。"
     },
     "icon": "https://ima.qq.com/favicon.ico",
     "maxConcurrency": 2,
-    "page": {
-      "title": "ima 状态",
-      "file": "./ui.html"
-    },
-    "permissions": ["usage:summary", "providers:list"],
     "options": {
       "qrPort": {
         "type": "string",

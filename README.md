@@ -1,6 +1,6 @@
 # magpie-ima
 
-**腾讯 ima（ima.copilot）接到 magpie：扫码登录、免费与 Copilot 模型、算力与活动面板、每日福利签到，一个插件全包。**
+**腾讯 ima（ima.copilot）接到 magpie：扫码登录、免费与 Copilot 模型、算力与活动查询、每日福利签到，一个插件全包。**
 
 ```text
 登录   微信扫码 / 读本机客户端 / 粘贴登录态，三条路任选，续期自动
@@ -136,7 +136,7 @@ provider 模型的 `toolcall` 仍是 `false`（ima 问答接口本身没有工�
 
 三个工具都读同一份 magpie 账号池，`ctx.abort` 透到底层；账号坏、读不到时给出结构化错误，不把「读不到」说成「没有」。
 
-magpie 的插件页还附带一个只读状态面板（`ui.html`）。它只通过宿主 bridge 读 `usage:summary` / `providers:list`，不直连网关、不弹登录、不写配置和凭据；读不到就显示「读不到」。面板不需要本地服务端口。
+1.0.14 起移除了只读状态面板（`ui.html`／插件页的「ima 状态」卡片）。额度与签到改用只读工具 `ima_quota` / `ima_checkin_status` 查询，provider 与登录不受影响。
 
 ---
 

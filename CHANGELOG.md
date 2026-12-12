@@ -103,6 +103,12 @@
 - **发布前自检又抓到一处配置漂移（BUG #169）**：1.0.11 把 `carryTurns` 默认提到 8 时只改了代码侧 `auth.options`，`package.json` 的 GUI 默认还停在 4 —— 宿主按 package.json 填值，实际生效 4，与代码默认各说各话。同步为 `default: "8"`，并新增包契约锁「package.json 与 auth.options 同名选项默认值必须一致（防配置漂移）」，两侧任何一处改默认不同步即红。回归 **146 → 147**，`npm test` 147/147，`npm run check` 21/21。
 - **发布通道**：新增 `.github/workflows/publish.yml`（tag `v*` → 校验 repository 与 tag/版本一致 → 跑测试 → `npm publish --provenance --access public`（NPM_TOKEN 或 OIDC）→ 建 GitHub Release），与 nircikt 其余插件同款。
 
+## 1.0.14 — 2026-12-11
+
+- **移除「ima 状态」页面卡片（用户要求）**：删除 `magpie.page` / `magpie.permissions` 声明、`./page` 子入口、`page.mjs` 与 `ui.html`；额度与签到继续走只读工具 `ima_quota` / `ima_checkin_status` 与额度卡片（`auth.usage`），provider、登录、签到钩子全部不变。包契约测试改为「page 已移除」反向锁（再声明 page / 留 ui.html 即红）。
+- **全面自检（第九轮）**：复核 `auth.refresh`（网络/代理抖动抛 retryable+network、只有 isAuthFailure 才 expired）、`usage`（aside 窗口不画假占比、失败 5s 短缓存、inflight 去重）、SSE 翻译层（空行边界、内容事件才续期的空闲看门狗、零正文不 finish 成 stop、错误先掐上游 reader）、`isAuthFailure`（只认 41/600001/401，网络/取消不算）、429 文案分层（限流≠欠费）——未发现新 bug，无需改动。
+- **回归 147 → 138**：随 page 移除删去 page.test 6 条与 regression7 的 ui.html 3 条；`npm test` 138/138，`npm run check` 21/21。
+
 ## 1.0.12 — 2026-12-11
 
 第七轮全面自检。确认并修复两处真 bug，均带离线回归。

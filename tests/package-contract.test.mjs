@@ -50,15 +50,14 @@ test("P3 契约：tools 子入口已导出且会随包发布", () => {
   }
 })
 
-test("P3 契约：page 页面文件与读权限在清单里；工具工厂从主入口导出", () => {
-  assert.ok(pkg.files?.includes("ui.html"), "files 漏了 ui.html")
-  const page = pkg.magpie?.page
-  assert.equal(page?.file, "./ui.html")
-  // 宿主入口查找只认主入口导出函数，不解析 ./tools / ./page 子路径，
-  // 也不启动 magpie.page.service；页面只走 bridge，工具必须从 index 再导出。
-  assert.equal(page?.service, undefined, "不要声明宿主不会启动的 page.service")
-  const perms = pkg.magpie?.permissions ?? []
-  for (const p of ["usage:summary", "providers:list"]) assert.ok(perms.includes(p), `缺读权限 ${p}`)
+test("P3 契约：page 面板已移除（1.0.14），工具工厂仍从主入口导出", () => {
+  // 用户要求去掉「ima 状态」页面卡片：page 声明/子入口/面板文件都不应再存在，
+  // 否则宿主仍会渲染卡片或加载已删除的 page.mjs 报错。
+  assert.equal(pkg.magpie?.page, undefined, "magpie.page 应已移除")
+  assert.equal(pkg.magpie?.permissions, undefined, "page 读权限应随面板一起移除")
+  assert.equal(pkg.exports?.["./page"], undefined, "exports 不应再留 ./page 子路径")
+  assert.ok(!pkg.files?.includes("ui.html"), "files 不应再带 ui.html")
+  assert.ok(!pkg.files?.includes("page.mjs"), "files 不应再带 page.mjs")
   assert.match(indexSrc, /export \{ ImaToolsPlugin \} from "\.\/tools\.mjs"/, "工具工厂必须从主入口导出，否则宿主不加载")
 })
 
