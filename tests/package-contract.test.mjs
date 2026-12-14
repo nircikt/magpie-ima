@@ -1,7 +1,7 @@
 // package.json 与代码的契约：宿主真正读取的字段必须存在且自洽
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { readFileSync } from "node:fs"
+import { readFileSync, existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
@@ -40,17 +40,17 @@ test("P2 契约：icon 与 maxConcurrency 是宿主能接受的形状", () => {
   assert.ok(Number.isInteger(mc) && mc > 0, `maxConcurrency 必须是正整数，现在是 ${mc}`)
 })
 
-test("P3 契约：tools 子入口已导出且会随包发布", () => {
-  assert.equal(pkg.exports?.["./tools"], "./tools.mjs", "宿主按 ./tools 子路径加载工具插件")
-  assert.ok(pkg.files?.includes("tools.mjs"), "files 里漏了 tools.mjs，npm 包里会没有工具入口")
-  const toolsSrc = readFileSync(join(root, "tools.mjs"), "utf8")
-  assert.match(toolsSrc, /export const ImaToolsPlugin/, "tools.mjs 必须导出工具工厂")
-  for (const name of ["ima_quota", "ima_checkin_status", "ima_probe"]) {
-    assert.ok(toolsSrc.includes(name), `tools.mjs 缺工具 ${name}`)
-  }
+test("P3 契约：tools / MCP 子入口已移除（1.0.15）", () => {
+  // 用户要求精简掉 MCP 能力：宿主会把插件的 tools 暴露成
+  // /mcp/magpie/tools/<package>，所以包不再声明 ./tools、不再带 tools.mjs，
+  // 主入口也不再导出工具工厂——否则装机后仍会挂一个 MCP 服务器。
+  assert.equal(pkg.exports?.["./tools"], undefined, "exports 不应再留 ./tools 子路径")
+  assert.ok(!pkg.files?.includes("tools.mjs"), "files 不应再带 tools.mjs")
+  assert.doesNotMatch(indexSrc, /ImaToolsPlugin/, "主入口不应再导出工具工厂")
+  assert.ok(!existsSync(join(root, "tools.mjs")), "tools.mjs 应已删除")
 })
 
-test("P3 契约：page 面板已移除（1.0.14），工具工厂仍从主入口导出", () => {
+test("P3 契约：page 面板已移除（1.0.14）", () => {
   // 用户要求去掉「ima 状态」页面卡片：page 声明/子入口/面板文件都不应再存在，
   // 否则宿主仍会渲染卡片或加载已删除的 page.mjs 报错。
   assert.equal(pkg.magpie?.page, undefined, "magpie.page 应已移除")
@@ -58,7 +58,6 @@ test("P3 契约：page 面板已移除（1.0.14），工具工厂仍从主入口
   assert.equal(pkg.exports?.["./page"], undefined, "exports 不应再留 ./page 子路径")
   assert.ok(!pkg.files?.includes("ui.html"), "files 不应再带 ui.html")
   assert.ok(!pkg.files?.includes("page.mjs"), "files 不应再带 page.mjs")
-  assert.match(indexSrc, /export \{ ImaToolsPlugin \} from "\.\/tools\.mjs"/, "工具工厂必须从主入口导出，否则宿主不加载")
 })
 
 test("P2 契约：package.json 与 auth.options 的同名选项默认值必须一致（防配置漂移）", () => {

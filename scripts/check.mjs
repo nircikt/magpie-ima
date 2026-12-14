@@ -23,7 +23,7 @@ const read = (rel) => readFileSync(join(ROOT, rel), "utf8")
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
-    if (name === ".git" || name === "node_modules" || name === "tools") continue
+    if (name === ".git" || name === "node_modules") continue
     const p = join(dir, name)
     const s = statSync(p)
     if (s.isDirectory()) walk(p, out)
@@ -146,6 +146,15 @@ const sections = ["登录", "模型", "额度", "活动", "签到", "安装"]
 const missing = sections.filter((s) => !readme.includes(s))
 if (missing.length) fail("README 覆盖", `缺「${missing.join(" / ")}」`)
 else ok("README 覆盖", sections.join(" / "))
+
+// ⑦ MCP / tools 子入口：1.0.15 起精简掉，宿主不应再为它挂 MCP 服务器
+const pkg = JSON.parse(read("package.json"))
+const toolsExport = typeof pkg.exports === "object" ? pkg.exports?.["./tools"] : undefined
+if (toolsExport || pkg.files?.includes("tools.mjs") || /ImaToolsPlugin/.test(read("index.mjs"))) {
+  fail("MCP 子入口", "包又带上了 tools 子入口（宿主会挂 magpie-ima 的 MCP 服务器）")
+} else {
+  ok("MCP 子入口", "未提供 tools / MCP 服务器")
+}
 
 // 汇报
 console.log("magpie-ima（ima）· check\n")

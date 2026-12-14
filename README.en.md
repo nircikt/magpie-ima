@@ -73,19 +73,10 @@ Then **login → WeChat QR**, scan, confirm. Pick `hy3` or `deepseek-v4.1-flash`
 | QR page port | 4391 | random port if taken |
 | Answer idle timeout (ms) | 45000 | error out when upstream only sends heartbeats |
 
-## Tools
-
-The chat models still declare `toolcall: false` — ima's Q&A endpoint has no tool channel. A separate tools sub-entry ships with the package:
-
-- `ima_quota` — balance, activity credit, paid credit and today's reward summary;
-- `ima_checkin_status` — read-only check-in state, never claims;
-- `ima_probe` — validates the sign-in via the balance endpoint only; no chat request and no credit spent.
-
-All three read the same magpie account pool, forward `ctx.abort`, and return structured errors instead of calling a missing quota "zero". The tools factory is re-exported from the main entry because the host only loads functions exported there. Since 1.0.14 the read-only status panel (`ui.html` / the "ima 状态" card) is removed; use the `ima_quota` / `ima_checkin_status` tools instead.
-
 ## Boundaries
 
-- **Tools**: ima's Q&A endpoint takes a single question string and has no tool channel, so every model declares `toolcall: false`. Read-only capabilities are exposed by the separate tools sub-entry above.
+- **Tools**: ima's Q&A endpoint takes a single question string and has no tool channel, so every model declares `toolcall: false`.
+- **MCP**: no tools / MCP sub-entry ships with the plugin (dropped in 1.0.15), so magpie adds no `magpie-ima` MCP server; quota, activity and check-in live in the plugin's own card and provider panel.
 - **Images**: not supported (`attachment: false`).
 - **Context window**: ima does not publish one; the plugin writes 0 and lets the host use its own table.
 - **Check-in**: ima's claim endpoint is client-only (403 from outside). The plugin still tries and reports exactly what happened; the reward itself is granted server-side and the ledger proves it.

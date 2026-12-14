@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.0.15 — 2026-12-14
+
+**精简掉 MCP / tools 子入口。** 插件只保留 provider 能力。
+
+- **移除 `tools.mjs`**：`ima_quota` / `ima_checkin_status` / `ima_probe` 三个只读工具不再随包发布，主入口不再导出 `ImaToolsPlugin`。magpie 因此不会再为它挂 `magpie-ima` 这个 MCP 服务器（`/mcp/magpie/tools/magpie-ima`）。
+- **包契约**：`exports` 收敛为 `./index.mjs`，`files` 去掉 `tools.mjs`。
+- **文档**：README / README.en.md 删掉「工具」小节，能力边界补一条「不提供 tools / MCP 子入口」；`scripts/check.mjs` 新增 MCP 子入口守卫（22 项）。
+- **回归 138 → 125**：删除 `tests/tools.test.mjs` 与只锁 tools 的用例（`regression4` 2 条、`regression7` 3 条、`regression8` 1 条、`regression` 1 条），包契约用例改为断言 tools 入口已不存在。`npm test` 125/125，`npm run check` 22/22。
+- provider、登录、模型、额度卡片、签到全部不变；provider id `ima` 与凭据不动，升级不需要重登。
+
 ## 1.0.0 — 2026-12-07
 
 首个版本。

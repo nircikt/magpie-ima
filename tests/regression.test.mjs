@@ -5,16 +5,15 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-const { ImaPlugin, ImaToolsPlugin } = await import("../index.mjs")
+const { ImaPlugin } = await import("../index.mjs")
 const { buildCatalog } = await import("../src/models.mjs")
 const { transcript, eventError } = await import("../src/chat.mjs")
 const { summarizeCheckin, todayGrants } = await import("../src/activity.mjs")
 const { recordOf, accountOf, beijingMidnight } = await import("../src/account.mjs")
 const { ImaError, _http } = await import("../src/http.mjs")
 
-test("宿主只认主入口导出函数：工具工厂必须从 index 再导出", () => {
+test("宿主只认主入口导出函数：provider 工厂从 index 导出，工具工厂不再导出", () => {
   assert.equal(typeof ImaPlugin, "function")
-  assert.equal(typeof ImaToolsPlugin, "function", "缺了它装机后三个只读工具一个都不存在")
 })
 
 test("模型 id 冲突：三条同名同类型不同 model_id 的行都要保留", () => {

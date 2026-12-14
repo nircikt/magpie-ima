@@ -11,7 +11,7 @@
 
 import assert from "node:assert/strict"
 import { test, after } from "node:test"
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -26,7 +26,6 @@ process.env.MAGPIE_IMA_HOST = mock.url
 
 const { ImaPlugin } = await import("../index.mjs")
 const { streamOpenAI } = await import("../src/chat.mjs")
-const { ImaToolsPlugin } = await import("../tools.mjs")
 
 after(async () => {
   await mock.close()
@@ -126,16 +125,4 @@ test("A3：流式错误帧 busy 提示同口径（rate+credit+broke）", async (
   assert.ok(CREDIT.test(err.error.message), `应含 credit 词：${err.error.message}`)
   assert.ok(BROKE.test(err.error.message), `应含 broke 词：${err.error.message}`)
   assert.ok(NOT_BALANCE.test(err.error.message), `应明说不是欠费：${err.error.message}`)
-})
-
-test("A3：tools RATE_LIMITED 同口径（rate+credit+broke）", async () => {
-  const dir = join(TEST_HOME, "auth8")
-  mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ ima: record("u8") }), "utf8")
-  const stub = async () => jsonRes({ code: 3, msg: "频繁" }, 429)
-  const plugin = await ImaToolsPlugin({ directory: dir }, { fetch: stub })
-  const r = await plugin.tool.ima_probe.execute({}, { directory: dir })
-  assert.equal(r.ok, false)
-  assert.equal(r.error.code, "RATE_LIMITED")
-  classify("tools", r.error.message, null)
 })

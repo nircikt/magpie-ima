@@ -786,10 +786,6 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   }
 }
 
-// 宿主入口查找只认主入口的导出函数，不会解析 exports["./tools"]。
-// 工具工厂必须从主入口再导出一次，否则装机后三个只读工具一个都不存在。
-export { ImaToolsPlugin } from "./tools.mjs"
-
 export const _internal = {
   PROVIDER,
   BASE,
