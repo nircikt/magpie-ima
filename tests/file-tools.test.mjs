@@ -49,3 +49,9 @@ test("fileTools 关闭后工具不可用", async () => {
     /FILE_TOOLS_DISABLED|PATH_OUTSIDE_ROOT/,
   )
 })
+
+test("fileTools 也读取宿主注入的插件 options（magpie tool CLI 路径）", async () => {
+  const injected = await ImaPlugin({ options: { fileRoots: temp } }, { fileTools: true })
+  const result = await injected.tool.ima_file_write.execute({ path: "from-options.txt", content: "ok" }, {})
+  assert.equal(JSON.parse(result.text).wrote, true)
+})

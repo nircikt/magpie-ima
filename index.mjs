@@ -162,12 +162,13 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   }
 
   const pluginOption = (key, fallback) => {
+    const merged = { ...options, ...(input?.options ?? {}), ...(input?.magpie?.options ?? {}) }
     try {
-      const v = magpie?.option?.(PROVIDER, key)
-      return v === undefined || v === null ? fallback : v
-    } catch {
-      return fallback
-    }
+      const fromHost = magpie?.option?.(PROVIDER, key)
+      if (fromHost !== undefined && fromHost !== null) return fromHost
+    } catch {}
+    const value = merged[key]
+    return value === undefined || value === null ? fallback : value
   }
 
   const boolOption = (key, fallback) => {
