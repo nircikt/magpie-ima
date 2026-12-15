@@ -45,3 +45,10 @@ docs/protocol.md     实测协议事实与复现命令
 - 不要 `console.log` token 或 cookie；
 - 不要把「读不到」写成「没有」：签到、额度、目录都一样，读不到就说读不到；
 - 不要在 `usage` 里画一个上游没给的占比窗口（`aside: true` 才是诚实的画法）。
+
+## 上下文与本机文件工具
+
+- system/developer 里的 `<system-reminder>`、技能目录、工作区规则是任务事实，必须原样带入 ima 的单问请求，不能当噪声删掉；
+- tool/tool_calls 消息要翻成纯文本标记，明确告诉模型「工具已执行、结果在下一条」，否则 ima 会答「无法访问文件」；
+- 同包 `tool` 钩子暴露本机文件读写，路径必须限制在 `ctx.directory` 或 `fileRoots` 内；宿主调用时先传当前工作目录，别让模型自己猜绝对路径；
+- `toolcall:true` 只表示宿主可把同包工具交给 agent；ima 上游仍然只有单问字符串，没有原生 function calling。

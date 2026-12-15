@@ -150,7 +150,7 @@ test("模型目录：免费 + Copilot 一起给，Copilot 带倍率", async () =
   assert.ok(models["copilot/hy3"], "Copilot 模型在")
   assert.equal(models["copilot/hy3"].rate, 0.2)
   assert.equal(models["deepseek-v4.1-flash-think"].capabilities.reasoning, true)
-  assert.equal(models["hy3"].capabilities.toolcall, false, "ima 没有工具通道，不假装支持")
+  assert.equal(models["hy3"].capabilities.toolcall, true, "同包本机文件工具需要宿主把 tools 交给 agent")
 })
 
 test("关掉 Copilot 选项后目录里只剩免费模型", async () => {

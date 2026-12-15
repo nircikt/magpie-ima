@@ -48,15 +48,17 @@ function entry(id, name, thinking, { free, rate }) {
     limit: { context: 0, output: 0 },
     // 契约要求两处都写：config 静态读 tool_call，provider.models 读 toolcall。
     // 只写 capabilities 会让宿主把能力当「没说」，静默退化为未知。
-    tool_call: false,
-    toolcall: false,
+    // ima 自身没有原生函数调用通道，但同包 tool 钩子把本机文件工具暴露给宿主；
+    // 必须声明 toolcall:true，否则宿主不会把工具定义交给 agent，模型也就无法发起调用。
+    tool_call: true,
+    toolcall: true,
     attachment: false,
     modalities: { input: ["text"], output: ["text"] },
     capabilities: {
       temperature: false,
       reasoning: !!thinking,
-      // ima 的问答接口一次只收一个字符串，没有工具通道。
-      toolcall: false,
+      // 工具执行在本机 tool 钩子完成；ima 的问答接口本身仍只收一个字符串。
+      toolcall: true,
       attachment: false,
       // 五类都要显式写：宿主对 output:{text:true} 判为「没说」
       // （inputSaid/outputsSaid 要求至少两类或有 false），

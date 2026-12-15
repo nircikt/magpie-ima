@@ -45,6 +45,7 @@ import {
 } from "./src/account.mjs"
 import {
   aggregateOpenAI,
+  contextText,
   conversationOf,
   errorResponse,
   isContextMessage,
@@ -59,6 +60,7 @@ import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCach
 import { invalidateUsageCache, readUsage } from "./src/usage.mjs"
 import { importLocalLogin } from "./src/login-local.mjs"
 import { startQrLogin } from "./src/login-qr.mjs"
+import { createImaFileTools } from "./src/file-tools.mjs"
 
 const AUTH_SKEW_MS = 10 * 60_000
 const CLAIM_COOLDOWN_MS = 30 * 60_000
@@ -151,6 +153,15 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   }
 
   const option = (key, fallback) => {
+    try {
+      const v = magpie?.option?.(PROVIDER, key)
+      return v === undefined || v === null ? fallback : v
+    } catch {
+      return fallback
+    }
+  }
+
+  const pluginOption = (key, fallback) => {
     try {
       const v = magpie?.option?.(PROVIDER, key)
       return v === undefined || v === null ? fallback : v
@@ -297,13 +308,13 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   // ── 一轮对话 ───────────────────────────────────────────────────────────────
   const sendTurn = async (
     account,
-    { model, question, conv, instructions, carried, signal },
+    { model, question, conv, instructions, carried, contexts, signal },
     { depth = 0, save = true } = {},
   ) => {
     const key = sessionKeyOf(account, model.robot, conv)
     let entry = getSession(key)
     if (entry && entry.turns >= SESSION_ROTATE_TURNS) entry = null
-    const opening = [carried, instructions, question].filter(Boolean).join("\n\n")
+    const opening = [carried, contexts, instructions, question].filter(Boolean).join("\n\n")
 
     try {
       let res
@@ -342,11 +353,11 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         if (!account.refresh) throw e
         const next = await ensureFresh({ ...account, expires: 0 }, { save })
         if (!next?.access || next.access === account.access) throw e
-        return await sendTurn(next, { model, question, conv, instructions, carried, signal }, { depth: depth + 1, save })
+        return await sendTurn(next, { model, question, conv, instructions, carried, contexts, signal }, { depth: depth + 1, save })
       }
       if (e.session) {
         sessions.delete(key)
-        return await sendTurn(account, { model, question, conv, instructions, carried, signal }, { depth: depth + 1, save })
+        return await sendTurn(account, { model, question, conv, instructions, carried, contexts, signal }, { depth: depth + 1, save })
       }
       throw e
     }
@@ -401,11 +412,12 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     const conv = conversationOf(chat.messages, sessionId)
     const instructions = systemText(chat.messages)
     const carried = transcript(chat.messages, index, numOption("carryTurns", SESSION_CARRY_TURNS))
+    const contexts = contextText(chat.messages)
 
     try {
       const toolSignal = signal
       const idleMs = numOption("bodyIdleMs", 45_000) || 45_000
-      const res = await sendTurn(account, { model, question: text, conv, instructions, carried, signal: toolSignal })
+      const res = await sendTurn(account, { model, question: text, conv, instructions, carried, contexts, signal: toolSignal })
       const modelId = String(chat.model).replace(new RegExp(`^${PROVIDER}/`), "")
       // OpenAI 默认非流式：只有显式 stream:true 才走 SSE，省略字段必须回 JSON。
       const wantsStream = chat.stream === true || chat.stream === 1 || chat.stream === "true"
@@ -569,6 +581,9 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   ]
 
   return {
+    // ═══ 同包本机文件工具：宿主自动加前缀，ima 自身仍无原生工具通道 ═════════
+    tool: createImaFileTools({ input, option: pluginOption }),
+
     // ═══ ① provider 表 ═════════════════════════════════════════════════════
     config(cfg) {
       cfg.provider ??= {}
@@ -643,6 +658,24 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           label: "回答空闲超时（毫秒）",
           description: "（默认 45000）流式回答里多久没有新内容就判定中断。只有真实内容算续期，心跳不算。",
           default: 45000,
+        },
+        {
+          key: "fileTools",
+          label: "启用本机文件工具",
+          description: "（默认开）向 agent 暴露 ima_file_read/write/edit/list；路径限制在当前工作目录或 fileRoots。",
+          default: true,
+        },
+        {
+          key: "fileRoots",
+          label: "文件工具允许目录",
+          description: "额外允许读写的本机目录，用分号或竖线分隔；留空只包含当前工作目录。",
+          default: "",
+        },
+        {
+          key: "maxFileChars",
+          label: "文件工具单次返回上限（字符）",
+          description: "（默认 20000）超过就截断并标 truncated:true，避免整棵代码库塞进 ima 的单问请求。",
+          default: 20000,
         },
       ],
 
@@ -795,6 +828,7 @@ export const _internal = {
   ensureFreshFor: (account) => account,
   cookieFor,
   isContextMessage,
+  contextText,
   COPILOT_PREFIX,
   HOST,
   CLIENT_VERSION,

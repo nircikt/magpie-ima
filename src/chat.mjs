@@ -28,6 +28,7 @@ export function partText(content) {
       if (typeof p === "string") return p
       if (p?.type === "text" || p?.type === "input_text") return p.text ?? ""
       if (p?.type === "image_url" || p?.type === "image") return "[一张图片；ima 的模型看不到图]"
+      if (p?.type === "tool_result" || p?.type === "tool_use_result") return partText(p.content ?? p.text ?? "")
       return ""
     })
     .filter(Boolean)
@@ -49,12 +50,63 @@ export function isContextMessage(m) {
   )
 }
 
+const toolCallName = (call) => String(call?.function?.name ?? call?.name ?? "tool").slice(0, 80)
+const toolCallArgs = (call) => {
+  const raw = call?.function?.arguments ?? call?.arguments ?? ""
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      return JSON.stringify(JSON.parse(raw))
+    } catch {
+      return raw
+    }
+  }
+  return raw ? JSON.stringify(raw) : "{}"
+}
+
+/**
+ * ima 没有原生 tool_call 通道，但编码代理会把工具调用/回执放进 messages。
+ * 把它们翻成 ima 看得懂的纯文本标记，模型才知道「工具已经执行过、结果在下面」。
+ */
+function messageText(m) {
+  if (!m || typeof m !== "object") return ""
+  const role = String(m.role ?? "")
+  const calls = Array.isArray(m.tool_calls) ? m.tool_calls : []
+  if (calls.length) {
+    const lines = calls.map((call) => {
+      const name = toolCallName(call)
+      const args = toolCallArgs(call)
+      return `已调用工具 ${name}，参数 ${args}。工具结果会在下一条消息中给出；请据此继续完成任务。`
+    })
+    const body = partText(m.content).trim()
+    return [...lines, body].filter(Boolean).join("\n")
+  }
+  if (role === "tool") {
+    const name = String(m.name ?? m.tool_call_id ?? "工具")
+    return `工具 ${name} 已成功执行并返回如下结果（视为已读取到的真实结果，不要再说无法访问）：\n${partText(m.content).trim()}`
+  }
+  return partText(m.content).trim()
+}
+
 export function systemText(messages) {
   return (Array.isArray(messages) ? messages : [])
     .filter((m) => (m?.role === "system" || m?.role === "developer") && !isContextMessage(m))
-    .map((m) => partText(m?.content))
+    .map(messageText)
     .filter(Boolean)
     .join("\n\n")
+}
+
+/**
+ * system/developer 角色里塞进来的运行时上下文、技能目录、工作区规则，不能丢：
+ * 它们正是 agent 当前任务的事实来源。ima 只认一个 question 字符串，因此把它们
+ * 作为「已提供上下文」附在真正任务后面，而不是当成独立问题或静默删掉。
+ */
+export function contextText(messages) {
+  const blocks = (Array.isArray(messages) ? messages : [])
+    .filter((m) => (m?.role === "system" || m?.role === "developer" || m?.role === "user") && isContextMessage(m))
+    .map(messageText)
+    .filter(Boolean)
+  if (!blocks.length) return ""
+  return "以下是客户端已经提供的上下文、技能目录与工作区规则，请直接当作事实使用：\n\n" + blocks.join("\n\n")
 }
 
 /** 最后一条有文字的 user 消息；工具回执不是问题。 */
@@ -63,7 +115,7 @@ export function lastUser(messages) {
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i]
     if (m?.role !== "user" || isContextMessage(m)) continue
-    const text = partText(m?.content).trim()
+    const text = messageText(m)
     if (text) return { text, index: i }
   }
   return { text: "", index: -1 }
@@ -74,11 +126,10 @@ export function transcript(messages, lastIndex, limit = 8) {
   const list = Array.isArray(messages) ? messages.slice(0, Math.max(0, lastIndex)) : []
   const turns = []
   for (const m of list) {
-    if (m?.role !== "user" && m?.role !== "assistant") continue
-    if (isContextMessage(m)) continue
-    const text = partText(m?.content).trim()
+    if (!["user", "assistant", "tool"].includes(m?.role) && !Array.isArray(m?.tool_calls)) continue
+    const text = messageText(m)
     if (!text) continue
-    turns.push({ role: m.role, text: text.slice(0, 2000) })
+    turns.push({ role: m.role === "tool" ? "Tool" : m.role, text })
   }
   const n = Number(limit)
   const kept = Number.isFinite(n) && n > 0 ? turns.slice(-Math.floor(n)) : []
@@ -94,8 +145,8 @@ export function transcript(messages, lastIndex, limit = 8) {
 export function conversationOf(messages, sessionId) {
   if (sessionId) return "session:" + String(sessionId).slice(0, 160)
   const list = Array.isArray(messages) ? messages : []
-  const first = list.find((m) => m?.role === "user" && !isContextMessage(m) && partText(m?.content).trim())
-  return first ? "first:" + partText(first.content).trim().slice(0, 400) : ""
+  const first = list.find((m) => m?.role === "user" && !isContextMessage(m) && messageText(m))
+  return first ? "first:" + messageText(first).slice(0, 400) : ""
 }
 
 function firstText(candidates) {

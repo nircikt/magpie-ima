@@ -40,14 +40,15 @@ test("P2 契约：icon 与 maxConcurrency 是宿主能接受的形状", () => {
   assert.ok(Number.isInteger(mc) && mc > 0, `maxConcurrency 必须是正整数，现在是 ${mc}`)
 })
 
-test("P3 契约：tools / MCP 子入口已移除（1.0.15）", () => {
-  // 用户要求精简掉 MCP 能力：宿主会把插件的 tools 暴露成
-  // /mcp/magpie/tools/<package>，所以包不再声明 ./tools、不再带 tools.mjs，
-  // 主入口也不再导出工具工厂——否则装机后仍会挂一个 MCP 服务器。
+test("P3 契约：同包 tool 钩子存在，独立 tools 子入口仍不存在", () => {
+  // 同包 tool 能被宿主自动加前缀并交给 agent；独立 ./tools 入口和 tools.mjs
+  // 会让宿主把它当成第二个插件/MCP 服务器，所以仍不允许存在。
   assert.equal(pkg.exports?.["./tools"], undefined, "exports 不应再留 ./tools 子路径")
   assert.ok(!pkg.files?.includes("tools.mjs"), "files 不应再带 tools.mjs")
   assert.doesNotMatch(indexSrc, /ImaToolsPlugin/, "主入口不应再导出工具工厂")
   assert.ok(!existsSync(join(root, "tools.mjs")), "tools.mjs 应已删除")
+  assert.match(indexSrc, /tool:\s*createImaFileTools\(/, "主入口应装配同包文件工具")
+  assert.ok(existsSync(join(root, "src/file-tools.mjs")), "文件工具源码应随包发布")
 })
 
 test("P3 契约：page 面板已移除（1.0.14）", () => {
@@ -65,8 +66,9 @@ test("P2 契约：package.json 与 auth.options 的同名选项默认值必须�
   // 还停在 4 —— 宿主按 package.json 的 default 填值，代码按它读，两处不一致
   // 会让 GUI 显示与实际生效各说各话。这里把每一处同名选项的默认值钉死对齐。
   const authDefaults = new Map()
-  for (const m of indexSrc.matchAll(/key:\s*"([A-Za-z]+)"[\s\S]*?default:\s*(\d+|true|false)/g)) {
-    authDefaults.set(m[1], m[2])
+  for (const m of indexSrc.matchAll(/key:\s*"([A-Za-z]+)"[\s\S]*?default:\s*(\d+|true|false|"[^"]*")/g)) {
+    const raw = m[2]
+    authDefaults.set(m[1], raw.startsWith('"') ? raw.slice(1, -1) : raw)
   }
   assert.ok(authDefaults.size >= 5, "auth.options 至少要解析出 5 个选项，正则可能失准")
   for (const [k, v] of Object.entries(pkg.magpie?.options ?? {})) {

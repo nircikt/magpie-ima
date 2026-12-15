@@ -31,8 +31,8 @@ test("模型 id 冲突：三条同名同类型不同 model_id 的行都要保留
 test("模型条目契约：顶层 tool_call/toolcall/attachment/modalities 与 capabilities 都要写", () => {
   const { models } = buildCatalog([{ model_type: 1, model_id: "a", model_name: "X" }], [])
   const m = Object.values(models)[0]
-  assert.equal(m.tool_call, false)
-  assert.equal(m.toolcall, false)
+  assert.equal(m.tool_call, true)
+  assert.equal(m.toolcall, true)
   assert.equal(m.attachment, false)
   assert.deepEqual(m.modalities, { input: ["text"], output: ["text"] })
   assert.equal(m.capabilities.input.text, true)

@@ -15,7 +15,7 @@ import {
 } from "../src/account.mjs"
 import { bkn, cookieFor, cookieField, withCookieField } from "../src/http.mjs"
 import { buildCatalog, rateOf, slug } from "../src/models.mjs"
-import { isContextMessage, lastUser, eventText, eventThinking, eventError, transcript, conversationOf } from "../src/chat.mjs"
+import { contextText, isContextMessage, lastUser, eventText, eventThinking, eventError, transcript, conversationOf } from "../src/chat.mjs"
 import { pickDayRows, normalizeDayRow, summarizeCheckin, dailyGrants, todayGrants } from "../src/activity.mjs"
 import { FREE_ROWS, COPILOT_ROWS } from "./mock-ima.mjs"
 
@@ -195,7 +195,7 @@ test("控制事件的业务码翻译成人话", () => {
   assert.match(eventError("ERROR", JSON.stringify({ Code: 1411 })).message, /不能用这个模型/)
 })
 
-test("客户端塞进 user 消息里的上下文要被滤掉", () => {
+test("客户端塞进 user 消息里的上下文要原样带入", () => {
   const ctx = { role: "user", content: "<system-reminder>…</system-reminder>" }
   assert.equal(isContextMessage(ctx), true)
   const messages = [
@@ -204,8 +204,22 @@ test("客户端塞进 user 消息里的上下文要被滤掉", () => {
     ctx,
   ]
   assert.deepEqual(lastUser(messages), { text: "真正的问题", index: 0 })
+  assert.match(contextText(messages), /system-reminder/)
   assert.equal(transcript(messages, 0), "", "没历史时不编历史")
   assert.match(conversationOf(messages, "sid"), /^session:sid$/)
+})
+
+test("工具调用与工具回执要转成 ima 能读懂的纯文本", () => {
+  const messages = [
+    { role: "system", content: "你是编码代理" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", function: { name: "read_file", arguments: '{"path":"README.md"}' } }] },
+    { role: "tool", tool_call_id: "c1", content: "# magpie-ima" },
+    { role: "user", content: "总结文件" },
+  ]
+  const carried = transcript(messages, 3, 8)
+  assert.match(carried, /已调用工具 read_file/)
+  assert.match(carried, /工具 c1 已成功执行/)
+  assert.match(carried, /# magpie-ima/)
 })
 
 // ─── 活动与签到 ──────────────────────────────────────────────────────────────

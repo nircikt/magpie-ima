@@ -101,10 +101,10 @@ const badNumber = Object.entries(built.models).find(([, m]) => Number.isNaN(Numb
 if (badNumber) fail("模型 limit", `${badNumber[0]} 里有 NaN`)
 else ok("模型 limit", "全是数字（未知名写 0）")
 
-if (Object.values(built.models).every((m) => m.capabilities.toolcall === false)) {
-  ok("能力声明", "toolcall 一律 false（ima 没有工具通道）")
+if (Object.values(built.models).every((m) => m.capabilities.toolcall === true && m.toolcall === true && m.tool_call === true)) {
+  ok("能力声明", "toolcall 三处一致为 true（同包本机文件工具对宿主可用）")
 } else {
-  fail("能力声明", "有模型声称支持工具，但 ima 的问答接口没有工具通道")
+  fail("能力声明", "同包文件工具已启用，但模型条目的 toolcall/tool_call 没同步为 true")
 }
 
 // ④ 签到 outcome
@@ -147,13 +147,20 @@ const missing = sections.filter((s) => !readme.includes(s))
 if (missing.length) fail("README 覆盖", `缺「${missing.join(" / ")}」`)
 else ok("README 覆盖", sections.join(" / "))
 
-// ⑦ MCP / tools 子入口：1.0.15 起精简掉，宿主不应再为它挂 MCP 服务器
+// ⑦ 同包 tool 钩子：宿主会加前缀，但不应再声明独立 ./tools 入口或 tools.mjs
 const pkg = JSON.parse(read("package.json"))
 const toolsExport = typeof pkg.exports === "object" ? pkg.exports?.["./tools"] : undefined
 if (toolsExport || pkg.files?.includes("tools.mjs") || /ImaToolsPlugin/.test(read("index.mjs"))) {
-  fail("MCP 子入口", "包又带上了 tools 子入口（宿主会挂 magpie-ima 的 MCP 服务器）")
+  fail("tools 子入口", "包又带上了独立 tools 子入口或第二工厂")
 } else {
-  ok("MCP 子入口", "未提供 tools / MCP 服务器")
+  ok("tools 子入口", "只有同包 tool 钩子，没有独立子入口")
+}
+
+const indexText = read("index.mjs")
+if (/\btool:\s*createImaFileTools\(/.test(indexText) && /createImaFileTools/.test(read("src/file-tools.mjs"))) {
+  ok("本机文件工具", "同包暴露 read/write/edit/list")
+} else {
+  fail("本机文件工具", "插件工厂没有装配 createImaFileTools")
 }
 
 // 汇报
