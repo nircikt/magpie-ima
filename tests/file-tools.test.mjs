@@ -55,3 +55,12 @@ test("fileTools 也读取宿主注入的插件 options（magpie tool CLI 路径�
   const result = await injected.tool.ima_file_write.execute({ path: "from-options.txt", content: "ok" }, {})
   assert.equal(JSON.parse(result.text).wrote, true)
 })
+
+test("magpie.option 返回 false 字符串时不误关文件工具", async () => {
+  const injected = await ImaPlugin(
+    { options: { fileRoots: temp }, magpie: { option: () => "false" } },
+    {},
+  )
+  const result = await injected.tool.ima_file_write.execute({ path: "string-false.txt", content: "ok" }, {})
+  assert.equal(JSON.parse(result.text).wrote, true)
+})

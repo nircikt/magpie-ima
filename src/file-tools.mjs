@@ -88,7 +88,10 @@ const textResult = (value) => ({ text: JSON.stringify(value, null, 2) })
 export function createImaFileTools({ input = {}, option = () => undefined } = {}) {
   const enabled = () => {
     const value = option("fileTools", true)
-    return value !== false && value !== "false" && value !== 0 && value !== "0"
+    // 宿主把 GUI 开关按 provider id 读（magpie.option(ima, key)），但插件 options
+    // 是整包级开关：magpie tool CLI 不会把布尔项塞进 provider 的 chosen 表。
+    // 因此只有显式布尔 false / 数字 0 才关闭；未设置或字符串值都按默认开处理。
+    return value !== false && value !== 0 && value !== "0"
   }
   const maxChars = () => {
     const value = Number(option("maxFileChars", 20000))
