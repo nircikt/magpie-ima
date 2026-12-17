@@ -358,9 +358,10 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       // 任一目录源失败就是「残缺」：即使另一个源成功，也不能按完整目录的长 TTL
       // 钉死——否则 Copilot 模型会在整个 TTL 里缺席。残缺用短 TTL，30s 后重试。
       const partial = kbFailed || copilotFailed
+      const fallback = got ? null : staticModels()
       const value = got
-        ? { at: Date.now(), models: built.models, index: built.index, ...(partial ? { partial: true, failed: true } : {}) }
-        : { at: Date.now(), failed: true, models: markFellBack(staticModels().models), index: staticModels().index }
+        ? { at: Date.now(), models: built.models, index: built.index, byWire: built.byWire, ...(partial ? { partial: true, failed: true } : {}) }
+        : { at: Date.now(), failed: true, models: markFellBack(fallback.models), index: fallback.index, byWire: fallback.byWire }
       catalogs.set(key, value)
       capMap(catalogs, 64)
       if (got && !partial) log(`目录：${got} 个模型（Copilot ${copilot.length} 条原始行）`)

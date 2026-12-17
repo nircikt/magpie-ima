@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 1.0.19 — 2026-12-18
+
+- **修复 wire-id 回归**：目录缓存现在同时保存 `index` 和 `byWire`，宿主用 `api.id`（如 `official_paid_hy3`、`official_1003`）发请求时不再 404。
+- 补真实目录 wire-id 的端到端回归。
+- 回归：`node --test tests/*.test.mjs` 155/155，`node scripts/check.mjs` 26/26。
+
 ## 1.0.18 — 2026-12-18
 
 **持久化 refresh journal、usage 取消隔离、模型元数据与发现自动化。**

@@ -135,7 +135,9 @@ test("思考模型才回传 reasoning_content", async () => {
 
 test("调用方用 wire id（api.id）也能解析回模型", async () => {
   const { plugin } = await pluginWith()
-  const res = await callChat(plugin, record("u-chat-wire"), { model: "ima/official_0", stream: false, session: "s-wire" })
+  const auth = record("u-chat-wire")
+  await plugin.provider.models({}, { auth })
+  const res = await callChat(plugin, auth, { model: "ima/official_paid_hy3", stream: false, session: "s-wire" })
   assert.equal(res.status, 200)
   assert.equal((await res.json()).choices[0].message.content, "你好，世界")
 })
