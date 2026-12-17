@@ -4,6 +4,7 @@ import { test } from "node:test"
 import { readFileSync, existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
+const { ImaPlugin } = await import("../index.mjs")
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
@@ -40,15 +41,24 @@ test("P2 契约：icon 与 maxConcurrency 是宿主能接受的形状", () => {
   assert.ok(Number.isInteger(mc) && mc > 0, `maxConcurrency 必须是正整数，现在是 ${mc}`)
 })
 
-test("P3 契约：同包 tool 钩子存在，独立 tools 子入口仍不存在", () => {
-  // 同包 tool 能被宿主自动加前缀并交给 agent；独立 ./tools 入口和 tools.mjs
-  // 会让宿主把它当成第二个插件/MCP 服务器，所以仍不允许存在。
+test("P3 契约：provider 不注册任何 tool 钩子或工具子入口", () => {
+  // ima 上游只有单问字符串，没有原生工具协议。provider-only 插件默认不挂
+  // 同包 tool；独立 ./tools 入口和 tools.mjs 更会把宿主当成第二个插件。
   assert.equal(pkg.exports?.["./tools"], undefined, "exports 不应再留 ./tools 子路径")
   assert.ok(!pkg.files?.includes("tools.mjs"), "files 不应再带 tools.mjs")
   assert.doesNotMatch(indexSrc, /ImaToolsPlugin/, "主入口不应再导出工具工厂")
   assert.ok(!existsSync(join(root, "tools.mjs")), "tools.mjs 应已删除")
-  assert.match(indexSrc, /tool:\s*createImaFileTools\(/, "主入口应装配同包文件工具")
-  assert.ok(existsSync(join(root, "src/file-tools.mjs")), "文件工具源码应随包发布")
+  assert.doesNotMatch(indexSrc, /createImaFileTools|\btool:\s*/, "主入口不应装配 tool 钩子")
+  assert.ok(!existsSync(join(root, "src/file-tools.mjs")), "文件工具源码应已删除")
+  assert.equal(pkg.magpie?.options?.fileTools, undefined, "fileTools 选项应已删除")
+  assert.equal(pkg.magpie?.options?.fileRoots, undefined, "fileRoots 选项应已删除")
+  assert.equal(pkg.magpie?.options?.maxFileChars, undefined, "maxFileChars 选项应已删除")
+})
+
+test("P3 契约：运行时插件对象没有 tool 钩子，refresh 标记为 rotating", async () => {
+  const plugin = await ImaPlugin({})
+  assert.equal(plugin.tool, undefined)
+  assert.equal(plugin.auth?.rotating, true)
 })
 
 test("P3 契约：page 面板已移除（1.0.14）", () => {

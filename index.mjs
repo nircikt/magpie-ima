@@ -39,6 +39,7 @@ import {
   accountFromPaste,
   accountOf,
   beijingDay,
+  beijingMidnight,
   recordOf,
   saveSeed,
   stale,
@@ -60,7 +61,8 @@ import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCach
 import { invalidateUsageCache, readUsage } from "./src/usage.mjs"
 import { importLocalLogin } from "./src/login-local.mjs"
 import { startQrLogin } from "./src/login-qr.mjs"
-import { createImaFileTools } from "./src/file-tools.mjs"
+import { accountIdentity, tokenDigest } from "./src/identity.mjs"
+import { withRefreshLock } from "./src/file-lock.mjs"
 
 const AUTH_SKEW_MS = 10 * 60_000
 const CLAIM_COOLDOWN_MS = 30 * 60_000
@@ -77,12 +79,13 @@ const state = (globalThis[STATE_KEY] ??= {
   inflight: new Map(), // `catalog:<key>` → Promise（并发合并）
   initiating: new Map(), // sessionKey → Promise<session_id>（并发首轮合并）
   claiming: new Map(), // `${accountKey}|${day}` → { at, ttl, result }
+  pendingSaves: new Map(), // accountKey → { next, oldAccess, oldRefresh }
 })
-const { sessions, refreshing, catalogs, inflight, initiating, claiming } = state
+const { sessions, refreshing, catalogs, inflight, initiating, claiming, pendingSaves } = state
 
-// uid 为空是合法账号（只粘贴 IMA-TOKEN / cookie 里没有 IMA-UID）。此时不能
-// 用 "anon"/"" 当缓存键，否则两个账号会共享目录、session、签到 memo。
-const accountKeyOf = (account) => String(account?.uid || account?.access || account?.refresh || "anon").slice(0, 120)
+// uid 为空是合法账号（只粘贴 IMA-TOKEN / cookie 里没有 IMA-UID）。此时用
+// token 指纹而不是原文，既避免串号，也不把凭据写进进程内 Map 键。
+const accountKeyOf = (account) => accountIdentity(account)
 
 // 宿主契约：目录全失败退回兜底表时必须标 magpie.fellBack，否则宿主把静态表
 // 当账号真实目录展示、不设 listError、还按成功 TTL 缓存。局部成功不能标。
@@ -161,16 +164,6 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     }
   }
 
-  const pluginOption = (key, fallback) => {
-    const merged = { ...options, ...(input?.options ?? {}), ...(input?.magpie?.options ?? {}) }
-    try {
-      const fromHost = magpie?.option?.(PROVIDER, key)
-      if (fromHost !== undefined && fromHost !== null) return fromHost
-    } catch {}
-    const value = merged[key]
-    return value === undefined || value === null ? fallback : value
-  }
-
   const boolOption = (key, fallback) => {
     const v = option(key, fallback)
     if (v === false || v === "false" || v === 0 || v === "0") return false
@@ -183,12 +176,62 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     return Number.isFinite(n) && n >= 0 ? n : fallback
   }
 
-  const persist = async (account) => {
+  const persist = async (account, origin = account) => {
+    const key = accountKeyOf(account)
     try {
       await client?.auth?.set?.({ path: { id: PROVIDER }, body: recordOf(account) })
+      pendingSaves.delete(key)
+      return true
     } catch (e) {
+      // 轮换后的 refresh_token 不能因为一次 auth.set 失败就丢；先留在内存，
+      // 下一次续期时会重试，并继续用这份已轮换的凭据。
+      pendingSaves.set(key, {
+        next: account,
+        oldAccess: String(origin?.access ?? ""),
+        oldRefresh: String(origin?.refresh ?? ""),
+        at: Date.now(),
+      })
       log(`保存登录态失败：${e?.message ?? e}`, "warn")
+      return false
     }
+  }
+
+  const pendingFor = (account) => {
+    const key = accountKeyOf(account)
+    const entry = pendingSaves.get(key)
+    if (!entry?.next?.access) return null
+    const sameCredential =
+      String(account?.access ?? "") === entry.oldAccess ||
+      String(account?.refresh ?? "") === entry.oldRefresh
+    if (!sameCredential) {
+      pendingSaves.delete(key)
+      return null
+    }
+    if (entry.next.access === account?.access) {
+      pendingSaves.delete(key)
+      return null
+    }
+    return entry
+  }
+
+  /**
+   * 0.1.6649 的账号级锁。旧宿主的 lock 可能是从不调用 fn 的 stub，
+   * 所以用 ran 标记检测；只有确认 fn 真的在锁内执行过才认这个锁。
+   */
+  const withHostLock = async (fn) => {
+    const lock = client?.auth?.lock
+    if (typeof lock !== "function") return await fn(null)
+    let ran = false
+    try {
+      const out = await lock({ path: { id: PROVIDER } }, async (stored) => {
+        ran = true
+        return await fn(stored)
+      })
+      if (ran) return out
+    } catch (e) {
+      if (ran) throw e
+    }
+    return await fn(null)
   }
 
   /**
@@ -196,14 +239,21 @@ export const ImaPlugin = async (input = {}, options = {}) => {
    * auth.refresh 与 ensureFresh 共用这张表，避免宿主定时续期和任意 hook 撞车。
    */
   const refreshShared = (account, { save = true } = {}) => {
-    const key = `${accountKeyOf(account)}|${account.refresh}`
+    const key = `${accountKeyOf(account)}|${tokenDigest(account.refresh)}`
     let p = refreshing.get(key)
     if (!p) {
-      p = refreshToken(account, { fetchImpl })
+      p = withHostLock(async (stored) => withRefreshLock(async () => {
+        // 锁内重读宿主记录：如果别的进程已经轮换了 access，直接收养。
+        const current = accountOf(stored)
+        if (current?.access && current.access !== account.access) return current
+        const pending = pendingFor(account)
+        if (pending) return pending.next
+        return await refreshToken(account, { fetchImpl })
+      }))
         .then(async (next) => {
           // 先落库再让后续请求读到新记录；否则刷新完成后、写回前的窗口里
           // 第二个请求会拿已作废的 refresh_token 再续一次。
-          if (save) await persist(next)
+          if (save) await persist(next, account)
           // token 轮换不影响余额/日历数值：只失效本账号，别清掉其它账号的缓存。
           invalidateUsageCache(account)
           invalidateUsageCache(next)
@@ -220,6 +270,12 @@ export const ImaPlugin = async (input = {}, options = {}) => {
 
   const ensureFresh = async (account, { save = true } = {}) => {
     if (!account?.access) return account
+    const pending = pendingFor(account)
+    if (pending) {
+      // 先补写；写不进去也继续用内存里的新票，绝不再拿旧 refresh 去刷。
+      await persist(pending.next, pending)
+      return pending.next
+    }
     if (!stale(account, Date.now(), AUTH_SKEW_MS)) return account
     if (!account.refresh) {
       if (account.expires && Date.now() >= account.expires) {
@@ -235,6 +291,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         log(`续期失败，继续用当前 token：${e?.message ?? e}`, "warn")
         return account
       }
+      if (e?.kind === "shape") throw e
       // 到点了但原因是网络/代理/上游 5xx（不是服务端说令牌不行）：
       // 这也不是掉线，报成可重试错误，magpie 不会把账号标成「已退出登录」。
       if (!isAuthFailure(e)) {
@@ -321,12 +378,14 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       let res
       if (!entry) {
         // 同一会话并发首轮只建一个 ima session；否则第二轮会跑进孤儿 session。
+        // 建会话的单飞不继承首个调用方的 signal：一个请求取消，不应拖死同一会话的
+        // 其它等待者。真正的问答请求仍各自使用自己的 signal。
         let id
         const flying = initiating.get(key)
         if (flying) {
           id = await flying
         } else {
-          const job = initSession(account, { name: question, robot: model.robot, signal, fetchImpl })
+          const job = initSession(account, { name: question, robot: model.robot, fetchImpl })
           initiating.set(key, job)
           try {
             id = await job
@@ -378,16 +437,16 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     try {
       account = accountOf(await getAuth())
     } catch (e) {
-      return errorResponse(401, `ima 读取登录态失败：${e?.message ?? e}`, { signIn: "expired" })
+      return errorResponse(401, `ima 读取登录态失败：${e?.message ?? e}`, { signIn: "expired", code: 41 })
     }
-    if (!account?.access) return errorResponse(401, "ima 未登录：先在 magpie 里点登录", { signIn: "expired" })
+    if (!account?.access) return errorResponse(401, "ima 未登录：先在 magpie 里点登录", { signIn: "expired", code: 41 })
     if (signal?.aborted) return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
 
     try {
       account = await ensureFresh(account)
     } catch (e) {
       // 网络/代理不通时不要报 401 —— 那会被宿主记成掉线，实际什么都没坏
-      if (isAuthFailure(e)) return errorResponse(401, e?.message ?? "ima 续期失败", { signIn: "expired" })
+      if (isAuthFailure(e)) return errorResponse(401, e?.message ?? "ima 续期失败", { signIn: "expired", code: 41 })
       return errorResponse(503, e?.message ?? "ima 续期暂时失败", { signIn: "kept" })
     }
 
@@ -423,10 +482,10 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       // OpenAI 默认非流式：只有显式 stream:true 才走 SSE，省略字段必须回 JSON。
       const wantsStream = chat.stream === true || chat.stream === 1 || chat.stream === "true"
       if (!wantsStream) {
-        const data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs })
+        const data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking })
         return new Response(JSON.stringify(data), { headers: { "content-type": "application/json; charset=utf-8" } })
       }
-      return streamOpenAI(res, modelId, { signal: toolSignal, idleMs })
+      return streamOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking })
     } catch (e) {
       if (e?.cancelled || e?.name === "AbortError" || signal?.aborted) {
         return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
@@ -434,8 +493,11 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       if (e?.timeout) {
         return errorResponse(504, `ima: 上游超时（${e?.message ?? e}）`, { signIn: "kept", retryAfter: 5 })
       }
-      if (e instanceof ImaError && e.auth) {
-        return errorResponse(401, `ima 登录被拒：${e.message}`, { signIn: "expired" })
+      if (e?.network) {
+        return errorResponse(503, `ima: 上游网络暂时不可用（${e?.message ?? e}）`, { signIn: "kept", retryAfter: 2 })
+      }
+      if (isAuthFailure(e)) {
+        return errorResponse(401, `ima 登录被拒：${e.message}`, { signIn: "expired", code: e?.code || 41 })
       }
       if (e instanceof ImaError && e.busy) {
         // 限流措辞必须同时命中宿主的 creditWords + brokeWords（battle-tested A3）：
@@ -445,31 +507,34 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         return errorResponse(429, `ima: 请求过于频繁，触发限流（${e.message}）；账号没有欠费/余额不足问题，无需充值，稍等几秒再试`, {
           signIn: "kept",
           retryAfter: Number(e.retryAfter) || 5,
+          code: e.code,
         })
       }
       if (e instanceof ImaError && e.notAllowed) {
-        return errorResponse(404, `ima: 这个账号不能用这个模型（${e.message}）`, { signIn: "kept" })
+        return errorResponse(404, `ima: 这个账号不能用这个模型（${e.message}）`, { signIn: "kept", code: e.code })
       }
       // 上游真实 HTTP 状态要透传，不能全塌成 502：429 让宿主换号/退避，
       // 403 不重试，404 只搁置该模型。
       const status = Number(e?.status) || 0
       if (status === 429) {
         // 同 A3：含 credit+broke 词，网关判 failCredit 立即透传，不做指数重试。
-        return errorResponse(429, `ima: 上游限流，请求过于频繁（${e?.message ?? e}）；非欠费/余额不足，无需充值，稍等几秒再试`, { signIn: "kept", retryAfter: Number(e.retryAfter) || 5 })
+        return errorResponse(429, `ima: 上游限流，请求过于频繁（${e?.message ?? e}）；非欠费/余额不足，无需充值，稍等几秒再试`, { signIn: "kept", retryAfter: Number(e.retryAfter) || 5, code: e.code })
       }
       if (status === 402) {
-        return errorResponse(429, `ima: 上游欠费/额度不足（${e?.message ?? e}）`, { signIn: "kept", retryAfter: 30 })
+        // 欠费/额度耗尽是终局状态，不应让宿主流式重试；只保留 kept，避免账号被误标。
+        return errorResponse(402, `ima: 上游欠费/额度不足（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
       }
-      if (status === 403) return errorResponse(403, `ima: 上游拒绝了这个请求（${e?.message ?? e}）`, { signIn: "kept" })
-      if (status === 404) return errorResponse(404, `ima: 上游没有这个资源（${e?.message ?? e}）`, { signIn: "kept" })
-      if (status >= 500) return errorResponse(status, `ima: 上游故障（${e?.message ?? e}）`, { signIn: "kept" })
+      if (status === 403) return errorResponse(403, `ima: 上游拒绝了这个请求（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
+      if (status === 404) return errorResponse(404, `ima: 上游没有这个资源（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
+      if (status >= 500) return errorResponse(status, `ima: 上游故障（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
       return errorResponse(502, `ima: ${e?.message ?? e}`, { signIn: "kept" })
     }
   }
 
   // ── 登录 ───────────────────────────────────────────────────────────────────
   const success = (account) => {
-    saveSeed(account)
+    // 默认不再复制一份明文凭据到磁盘；确实需要给 doctor/离线工具用时显式开启。
+    if (process.env.MAGPIE_IMA_SAVE_SEED === "1") saveSeed(account)
     return {
       type: "success",
       access: recordOf(account).access,
@@ -582,9 +647,6 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   ]
 
   return {
-    // ═══ 同包本机文件工具：宿主自动加前缀，ima 自身仍无原生工具通道 ═════════
-    tool: createImaFileTools({ input, option: pluginOption }),
-
     // ═══ ① provider 表 ═════════════════════════════════════════════════════
     config(cfg) {
       cfg.provider ??= {}
@@ -592,7 +654,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         name: PROVIDER_NAME,
         npm: SDK,
         api: BASE,
-        models: staticModels().models,
+        models: staticModels({ staticConfig: true }).models,
       }
     },
 
@@ -628,7 +690,18 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       icon: ICON,
       maxConcurrency: 2,
       refreshLead: REFRESH_LEAD_MS,
+      // ima 每次续期都会轮换 refresh_token；告知宿主不要把登录态当成可复制的静态凭据。
+      rotating: true,
       methods,
+      same(a, b) {
+        const left = accountOf(a)
+        const right = accountOf(b)
+        if (!left || !right) return undefined
+        if (left.uid && right.uid) return left.uid === right.uid
+        const l = tokenDigest(left.refresh || left.access)
+        const r = tokenDigest(right.refresh || right.access)
+        return l !== "anon" && l === r
+      },
       options: [
         {
           key: "includeCopilot",
@@ -660,30 +733,16 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           description: "（默认 45000）流式回答里多久没有新内容就判定中断。只有真实内容算续期，心跳不算。",
           default: 45000,
         },
-        {
-          key: "fileTools",
-          label: "启用本机文件工具",
-          description: "（默认开）向 agent 暴露 ima_file_read/write/edit/list；路径限制在当前工作目录或 fileRoots。",
-          default: true,
-        },
-        {
-          key: "fileRoots",
-          label: "文件工具允许目录",
-          description: "额外允许读写的本机目录，用分号或竖线分隔；留空只包含当前工作目录。",
-          default: "",
-        },
-        {
-          key: "maxFileChars",
-          label: "文件工具单次返回上限（字符）",
-          description: "（默认 20000）超过就截断并标 truncated:true，避免整棵代码库塞进 ima 的单问请求。",
-          default: 20000,
-        },
       ],
 
       /** magpie 定时续期用；返回的 access 必须是插件自己的 JSON 记录。 */
       async refresh(auth) {
         const account = accountOf(auth)
         if (!account) throw Object.assign(new Error("ima 未登录"), { signIn: "expired" })
+        const pending = pendingFor(account)
+        if (pending) {
+          return { access: recordOf(pending.next).access, refresh: pending.next.refresh, expires: pending.next.expires }
+        }
         try {
           // 与 ensureFresh 共用单飞表：宿主定时续期和任意 hook 同时触发时，
           // 同一个 refresh_token 只会被花一次（ima 每次续期都会轮换它）。
@@ -692,6 +751,10 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         } catch (e) {
           // 网络/代理不通 ≠ 登录失效：报成可重试错误，magpie 才会稍后再试而不是写 lapsed
           if (isAuthFailure(e)) throw Object.assign(new Error(`ima 续期失败：${e?.message ?? e}`), { signIn: "expired" })
+          if (e?.kind === "shape") throw Object.assign(new Error(`ima 续期响应形状异常：${e?.message ?? e}`), {
+            retryable: false,
+            signIn: "kept",
+          })
           throw Object.assign(new Error(`ima 续期暂时失败（网络问题，不是登录失效）：${e?.message ?? e}`), {
             retryable: true,
             network: true,
@@ -705,14 +768,35 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           apiKey: "",
           headers: {},
           async fetch(input, init) {
-            const req = input instanceof Request ? input : null
-            const headers = new Headers(init?.headers ?? req?.headers ?? {})
-            let body = init?.body
-            // req 之后只读 headers/signal，不再读 body：直接 text()，省一份 body 缓冲复制。
-            if (body == null && req) body = await req.text()
-            // 宿主取消信号必须一路透到上游：不然用户点了停止，ima 还在生成（付费模型照样扣算力）
-            const signal = init?.signal ?? req?.signal ?? undefined
-            return await handleChat(getAuth, { headers, body, signal })
+            let req
+            try {
+              // 统一走 Request 构造器，让 init 对 Request 的 method/body/headers/signal
+              // 覆盖语义与 fetch 保持一致。
+              req = new Request(input, init)
+            } catch (e) {
+              return errorResponse(400, `ima: 请求形状无法解析（${e?.message ?? e}）`)
+            }
+            if (req.signal?.aborted) return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
+
+            let body = ""
+            try {
+              body = await req.text()
+            } catch (e) {
+              if (e?.name === "AbortError" || req.signal?.aborted) {
+                return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
+              }
+              return errorResponse(400, `ima: 读取请求体失败（${e?.message ?? e}）`)
+            }
+
+            try {
+              // 宿主取消信号必须一路透到上游：不然用户点了停止，ima 还在生成（付费模型照样扣算力）
+              return await handleChat(getAuth, { headers: req.headers, body, signal: req.signal })
+            } catch (e) {
+              if (e?.cancelled || e?.name === "AbortError" || req.signal?.aborted) {
+                return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
+              }
+              return errorResponse(502, `ima: 请求处理失败（${e?.message ?? e}）`, { signIn: "kept" })
+            }
           },
         }
       },
@@ -727,7 +811,17 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         if (!account?.access) return { error: "ima 未登录", windows: [], signIn: "expired" }
         try {
           const fresh = await ensureFresh(account)
-          return await readUsage(fresh, { fetchImpl })
+          const usage = await readUsage(fresh, { fetchImpl })
+          if (magpie?.cardActions === true) {
+            return {
+              ...usage,
+              actions: [
+                { id: "open-imaclient", label: "打开 ima 客户端" },
+                { id: "reimport-local", label: "重新导入本机登录" },
+              ],
+            }
+          }
+          return usage
         } catch (e) {
           return {
             error: `ima 额度读取失败：${e?.message ?? e}`,
@@ -764,7 +858,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         const memoTTL = memo?.ttl ?? CLAIM_COOLDOWN_MS
         if (memo && Date.now() - memo.at < memoTTL) return memo.result
 
-        const result = await (async () => {
+        let result = await (async () => {
           // ① 流水：唯一无法伪造的到账证据
           let grants = []
           try {
@@ -795,14 +889,28 @@ export const ImaPlugin = async (input = {}, options = {}) => {
 
           // 领完再读一次流水：ima 的到账可能就在刚才。只有金额未知时才值得多花
           // 一个 RTT；claim.credit>0 已经知道结果。
-          if (claim?.ok && !(Number(claim.credit) > 0)) {
+          if (claim?.ambiguous || (claim?.ok && !(Number(claim.credit) > 0))) {
             try {
+              if (claim?.ambiguous) {
+                invalidateHistoryCache(account)
+                invalidateActivityCache(account)
+                invalidateBalanceCache(account)
+              }
               const after = todayGrants(await readHistory(account, { fetchImpl }), Date.now())
               if (dailyGrants(after).length) return summarizeCheckin({ grants: after, activity, claim, now: Date.now() })
             } catch {}
           }
           return summarizeCheckin({ grants, activity, claim, now: Date.now() })
         })()
+
+        if (result.actionRequired && input?.magpie?.checkinActionRequired === true) {
+          const { actionRequired: _actionRequired, ...rest } = result
+          result = {
+            ...rest,
+            outcome: "action_required",
+            until: beijingMidnight(Date.now()) + 86_400_000,
+          }
+        }
 
         // 失败不是终态：一次网络抖动不该把当天签到报废。失败只记 30 秒。
         const ttl = result.outcome === "failed" ? CLAIM_FAIL_COOLDOWN_MS : CLAIM_COOLDOWN_MS
@@ -816,6 +924,16 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         log(`签到（${provider?.id ?? PROVIDER}）：${result.outcome} ${result.message ?? ""}`, "info")
         return result
       },
+
+      async action(_getAuth, _provider, { id } = {}) {
+        if (id === "open-imaclient") return { url: HOST.startsWith("https://") ? HOST : "https://ima.qq.com" }
+        if (id === "reimport-local") {
+          return {
+            message: "请在 magpie 的 ima 登录页选择「用本机 ima.copilot 客户端」，或重新扫码登录。",
+          }
+        }
+        return { message: `ima 没有这个卡片动作：${String(id ?? "")}` }
+      },
     },
   }
 }
@@ -826,6 +944,7 @@ export const _internal = {
   modelOf,
   sessions,
   catalogs,
+  pendingSaves,
   ensureFreshFor: (account) => account,
   cookieFor,
   isContextMessage,

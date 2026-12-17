@@ -8,6 +8,7 @@
 index.mjs            九个钩子的装配处，只做编排
 src/constants.mjs    域名、端点、客户端指纹、兜底模型表
 src/http.mjs         cookie 拼装、bkn、信封解析、UA、ImaError
+src/identity.mjs     账号/token 指纹，缓存键不落凭据原文
 src/account.mjs      账号 ↔ magpie 账号记录、种子文件、北京时间
 src/endpoints.mjs    六个具体接口，一个函数一个端点
 src/login-qr.mjs     微信扫码三步 + 本机登录页
@@ -34,8 +35,8 @@ docs/protocol.md     实测协议事实与复现命令
 ## 改动流程
 
 1. 改代码；
-2. `npm test`（125 个用例，含对假 ima 的端到端、包契约守卫与本轮回归锁；1.0.14 移除 page 面板后少 9 条，1.0.15 移除 tools/MCP 子入口后少 13 条）；
-3. `npm run check`（21 项静态自检，退出码必须 0）；
+2. `node --test tests/*.test.mjs`（含对假 ima 的端到端、包契约守卫与回归锁）；
+3. `node scripts/check.mjs`（静态自检，退出码必须 0）；
 4. 改了协议事实，同步 `docs/protocol.md` 与 `NOTICE.md`；
 5. 发版：`CHANGELOG.md` 记一条，`package.json` 提版本，tag 后推送。
 
@@ -46,9 +47,9 @@ docs/protocol.md     实测协议事实与复现命令
 - 不要把「读不到」写成「没有」：签到、额度、目录都一样，读不到就说读不到；
 - 不要在 `usage` 里画一个上游没给的占比窗口（`aside: true` 才是诚实的画法）。
 
-## 上下文与本机文件工具
+## 上下文边界
 
 - system/developer 里的 `<system-reminder>`、技能目录、工作区规则是任务事实，必须原样带入 ima 的单问请求，不能当噪声删掉；
-- tool/tool_calls 消息要翻成纯文本标记，明确告诉模型「工具已执行、结果在下一条」，否则 ima 会答「无法访问文件」；
-- 同包 `tool` 钩子暴露本机文件读写，路径必须限制在 `ctx.directory` 或 `fileRoots` 内；宿主调用时先传当前工作目录，别让模型自己猜绝对路径；
-- `toolcall:true` 只表示宿主可把同包工具交给 agent；ima 上游仍然只有单问字符串，没有原生 function calling。
+- ima 上游只有单问字符串，没有原生 function calling；本插件不提供 `tool` 钩子、本机文件工具或文本工具桥；
+- 模型能力位必须如实声明 `toolcall:false`；不要为了 agent 形态伪造工具调用；
+- 历史消息只做角色/文本拼接，单条历史保留 2000 字上限，当前用户任务不截断。

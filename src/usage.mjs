@@ -10,6 +10,7 @@
 import { USAGE_FAIL_TTL_MS, USAGE_TTL_MS } from "./constants.mjs"
 import { beijingDay } from "./account.mjs"
 import { activityGrants, dailyGrants, isClaimed, readActivity, readBalance, readHistory, todayGrants } from "./activity.mjs"
+import { accountCacheKey, accountIdentity } from "./identity.mjs"
 
 // 跨热重载共享：插件重载会重新 import 本文件，但同一账号的额度仍在缓存里；
 // inflight 把「四个面板同时问」合并成一份上游请求（3 个端点 = 3 次，不是 12 次）。
@@ -37,7 +38,7 @@ function aside(name, display, unit = "算力", extra = {}) {
  */
 export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher } = {}) {
   const doFetch = fetchImpl ?? fetcher
-  const key = `${String(account?.uid || "").slice(0, 40)}|${String(account?.access || "").slice(0, 40)}`
+  const key = accountCacheKey(account)
   const day = beijingDay(now)
   const hit = cache.get(key)
   if (hit && hit.day === day && now - hit.at < (hit.failed ? USAGE_FAIL_TTL_MS : USAGE_TTL_MS)) return hit.value
@@ -108,7 +109,6 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher 
       user: String(account?.uid || ""),
       balance: balance.total === null ? "读不到" : `${fmt(balance.total)} ${balance.unit}`,
       windows,
-      signIn: "kept",
     }
   } catch (e) {
     failed = true
@@ -139,6 +139,6 @@ export function clearUsageCache() {
 
 /** 续期只影响 token，不影响余额数值：按账号失效，别把其它账号的缓存也清掉。 */
 export function invalidateUsageCache(account) {
-  const prefix = `${String(account?.uid || "").slice(0, 40)}|`
+  const prefix = `${accountIdentity(account)}|`
   for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k)
 }

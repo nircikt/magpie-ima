@@ -4,14 +4,15 @@
 
 import { randomUUID } from "node:crypto"
 import { EP } from "./constants.mjs"
-import { postJson, postSSE } from "./http.mjs"
+import { ImaError, numericLike, postJson, postSSE } from "./http.mjs"
 import { applyTokens } from "./account.mjs"
 
 /** 账号自己的模型目录。body 决定 scene：{} 免费 / {scene:1} Copilot。 */
 export async function readModels(account, body = {}, { timeout = 20_000, fetchImpl } = {}) {
   const env = await postJson(EP.models, body, account, { timeout, fetchImpl })
-  const rows = env?.models ?? env?.data?.models ?? env?.list ?? env?.data?.list ?? []
-  return Array.isArray(rows) ? rows : []
+  const rows = [env?.models, env?.data?.models, env?.list, env?.data?.list].find(Array.isArray)
+  if (!rows) throw new ImaError("ima 的模型目录响应没有 models 数组", { kind: "shape" })
+  return rows
 }
 
 /** 开一个会话。robot 决定是知识库问答（10000）还是 Copilot（15）。 */
@@ -62,10 +63,18 @@ export async function refreshToken(account, { fetchImpl } = {}) {
     { ...account, access: account.access || refresh },
     { timeout: 15_000, fetchImpl },
   )
-  const token = String(env.token || env.Token || env.data?.token || "")
-  if (!token) throw Object.assign(new Error("ima 的续期没有返回 token"), { auth: true, code: 41 })
-  const raw = Number(env.token_valid_time ?? env.TokenValidTime ?? 0) || 7200
+  const data = env?.data ?? {}
+  const token = String(env.token || env.Token || env.access_token || data.token || data.access_token || "")
+  // 200/code 0 但没有 token 是形状漂移，不是服务端拒绝登录；不能误标 41/expired。
+  if (!token) throw new ImaError("ima 的续期响应没有 token", { kind: "shape" })
+  const raw = numericLike(
+    env.token_valid_time ?? env.TokenValidTime ?? env.expires_in ?? data.token_valid_time ?? data.expires_in,
+  ) || 7200
   const expires = raw > 1e12 ? raw : raw > 1e9 ? raw * 1000 : Date.now() + raw * 1000
-  const next = applyTokens(account, { access: token, refresh: String(env.refresh_token || env.RefreshToken || refresh), expires })
+  const next = applyTokens(account, {
+    access: token,
+    refresh: String(env.refresh_token || env.RefreshToken || env.refreshToken || data.refresh_token || data.refreshToken || refresh),
+    expires,
+  })
   return next
 }

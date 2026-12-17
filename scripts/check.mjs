@@ -10,7 +10,7 @@
 //
 // 退出码 0 = 全过。
 
-import { readFileSync, readdirSync, statSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { join, dirname, extname } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
@@ -35,6 +35,8 @@ function walk(dir, out = []) {
 // ① 钩子形状
 const { ImaPlugin } = await import(pathToFileURL(join(ROOT, "index.mjs")).href)
 const plugin = await ImaPlugin({ client: { app: { log: () => {} } }, magpie: { option: () => undefined } })
+if (plugin.tool === undefined) ok("tool 钩子", "未注册")
+else fail("tool 钩子", "provider 不应返回 tool 对象")
 
 const hooks = [
   ["config", typeof plugin.config === "function"],
@@ -69,6 +71,11 @@ if (cfg.provider?.ima?.api && Object.keys(cfg.provider.ima.models ?? {}).length 
 } else {
   fail("config 表", "缺 api 或 models，未登录时模型选择器会是空的")
 }
+if (Object.values(cfg.provider?.ima?.models ?? {}).every((m) => m.tool_call === false && m.toolcall === undefined && m.capabilities?.toolcall === false)) {
+  ok("静态能力声明", "config 表只写 tool_call=false，不混写动态形态")
+} else {
+  fail("静态能力声明", "config 静态模型必须 tool_call=false、capabilities.toolcall=false，且不写 toolcall")
+}
 
 // ② 出站请求都带 UA
 for (const file of walk(join(ROOT, "src")).filter((f) => extname(f) === ".mjs")) {
@@ -101,15 +108,15 @@ const badNumber = Object.entries(built.models).find(([, m]) => Number.isNaN(Numb
 if (badNumber) fail("模型 limit", `${badNumber[0]} 里有 NaN`)
 else ok("模型 limit", "全是数字（未知名写 0）")
 
-if (Object.values(built.models).every((m) => m.capabilities.toolcall === true && m.toolcall === true && m.tool_call === true)) {
-  ok("能力声明", "toolcall 三处一致为 true（同包本机文件工具对宿主可用）")
+if (Object.values(built.models).every((m) => m.capabilities.toolcall === false && m.toolcall === false && m.tool_call === undefined)) {
+  ok("能力声明", "动态目录 toolcall=false，未伪造上游原生工具")
 } else {
-  fail("能力声明", "同包文件工具已启用，但模型条目的 toolcall/tool_call 没同步为 true")
+  fail("能力声明", "动态模型条目必须 toolcall=false 且不混写静态形态 tool_call")
 }
 
 // ④ 签到 outcome
 const { summarizeCheckin } = await import(pathToFileURL(join(ROOT, "src", "activity.mjs")).href)
-const LEGAL = new Set(["claimed", "done", "ineligible", "inactive", "captcha", "failed"])
+const LEGAL = new Set(["claimed", "done", "ineligible", "inactive", "captcha", "action_required", "failed"])
 const cases = [
   summarizeCheckin({ grants: [{ title: "每日登录福利", amount: 50, ts: Date.now() }] }),
   summarizeCheckin({ claim: { ok: true, credit: 50 } }),
@@ -147,20 +154,20 @@ const missing = sections.filter((s) => !readme.includes(s))
 if (missing.length) fail("README 覆盖", `缺「${missing.join(" / ")}」`)
 else ok("README 覆盖", sections.join(" / "))
 
-// ⑦ 同包 tool 钩子：宿主会加前缀，但不应再声明独立 ./tools 入口或 tools.mjs
+// ⑦ provider-only：不挂同包 tool 钩子，也没有独立 ./tools 入口或 tools.mjs
 const pkg = JSON.parse(read("package.json"))
 const toolsExport = typeof pkg.exports === "object" ? pkg.exports?.["./tools"] : undefined
 if (toolsExport || pkg.files?.includes("tools.mjs") || /ImaToolsPlugin/.test(read("index.mjs"))) {
   fail("tools 子入口", "包又带上了独立 tools 子入口或第二工厂")
 } else {
-  ok("tools 子入口", "只有同包 tool 钩子，没有独立子入口")
+  ok("tools 子入口", "没有独立 tools 子入口")
 }
 
 const indexText = read("index.mjs")
-if (/\btool:\s*createImaFileTools\(/.test(indexText) && /createImaFileTools/.test(read("src/file-tools.mjs"))) {
-  ok("本机文件工具", "同包暴露 read/write/edit/list")
+if (/\btool:\s*/.test(indexText) || /createImaFileTools/.test(indexText) || existsSync(join(ROOT, "src", "file-tools.mjs"))) {
+  fail("工具桥", "provider 不应注册 tool 钩子、文件工具或文本工具桥")
 } else {
-  fail("本机文件工具", "插件工厂没有装配 createImaFileTools")
+  ok("工具桥", "未注册 tool 钩子 / 文件工具")
 }
 
 // 汇报

@@ -9,15 +9,16 @@
 //
 // 另外提供种子文件与北京时间工具。
 
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, renameSync, unlinkSync } from "node:fs"
+import { randomBytes } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { CLIENT_TYPE, CLIENT_VERSION, TOKEN_TTL_SECONDS } from "./constants.mjs"
-import { cookieField, defaultIua } from "./http.mjs"
+import { cookieField, defaultIua, numericLike } from "./http.mjs"
+import { tokenDigest } from "./identity.mjs"
 
 const num = (v) => {
-  const n = Number(v)
-  return Number.isFinite(n) ? n : 0
+  return numericLike(v) ?? 0
 }
 
 export const SEED_DIR = join(homedir(), ".cache", "magpie", "ima")
@@ -116,7 +117,8 @@ export function normalize(raw) {
     cookie: String(raw.cookie ?? ""),
     nickname: String(raw.nickname ?? ""),
     source: String(raw.source ?? ""),
-    accountId: String(raw.accountId ?? uid ?? "ima"),
+    // 无 uid 时不能用固定 "ima" 当宿主身份：优先 refresh，再退 access 指纹。
+    accountId: String(raw.accountId ?? (uid || `ima:${tokenDigest(raw.refresh ?? raw.refresh_token ?? access)}`)),
   }
 }
 
@@ -197,14 +199,21 @@ export function applyTokens(account, { access, refresh, expires }) {
 }
 
 export function saveSeed(account) {
+  const tmp = `${SEED_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
   try {
     mkdirSync(SEED_DIR, { recursive: true })
-    writeFileSync(SEED_FILE, JSON.stringify({ ...account, savedAt: new Date().toISOString() }, null, 2), "utf8")
+    // 先写同目录临时文件再原子替换，避免进程中断留下半截 JSON。
+    writeFileSync(tmp, JSON.stringify({ ...account, savedAt: new Date().toISOString() }, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    })
     try {
-      chmodSync(SEED_FILE, 0o600)
+      chmodSync(tmp, 0o600)
     } catch {}
+    renameSync(tmp, SEED_FILE)
     return true
   } catch {
+    try { unlinkSync(tmp) } catch {}
     return false
   }
 }

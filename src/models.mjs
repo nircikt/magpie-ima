@@ -11,6 +11,7 @@
 // 解析不出来的收费说明照样标成收费（rate 留空），不会说成免费。
 
 import { BASE, COPILOT_PREFIX, ROBOT, SDK, STATIC_MODELS } from "./constants.mjs"
+import { numericLike } from "./http.mjs"
 
 export const slug = (name) =>
   String(name ?? "")
@@ -36,7 +37,7 @@ export function isFree(copy) {
   return r !== null && r === 0
 }
 
-function entry(id, name, thinking, { free, rate }) {
+function entry(id, name, thinking, { free, rate }, { staticConfig = false } = {}) {
   return {
     id,
     name,
@@ -46,19 +47,16 @@ function entry(id, name, thinking, { free, rate }) {
     // ima 的目录不下发上下文窗口。填 0 让宿主用它自己的模型库，
     // 写一个猜的数字会让 agent 提前压缩或超长报错。
     limit: { context: 0, output: 0 },
-    // 契约要求两处都写：config 静态读 tool_call，provider.models 读 toolcall。
-    // 只写 capabilities 会让宿主把能力当「没说」，静默退化为未知。
-    // ima 自身没有原生函数调用通道，但同包 tool 钩子把本机文件工具暴露给宿主；
-    // 必须声明 toolcall:true，否则宿主不会把工具定义交给 agent，模型也就无法发起调用。
-    tool_call: true,
-    toolcall: true,
+    // 契约按位置二选一：config 静态表读 tool_call，provider.models 动态表读
+    // toolcall。ima 的问答接口只有单个 question 字符串，没有原生工具通道。
+    ...(staticConfig ? { tool_call: false } : { toolcall: false }),
     attachment: false,
     modalities: { input: ["text"], output: ["text"] },
     capabilities: {
       temperature: false,
       reasoning: !!thinking,
-      // 工具执行在本机 tool 钩子完成；ima 的问答接口本身仍只收一个字符串。
-      toolcall: true,
+      // 能力位只描述宿主能否向该模型透传工具参数；ima 上游没有工具协议。
+      toolcall: false,
       attachment: false,
       // 五类都要显式写：宿主对 output:{text:true} 判为「没说」
       // （inputSaid/outputsSaid 要求至少两类或有 false），
@@ -71,7 +69,7 @@ function entry(id, name, thinking, { free, rate }) {
   }
 }
 
-const rowKey = (row) => `${Number(row?.model_type ?? row?.type)}:${String(row?.model_id ?? row?.id ?? "")}`
+const rowKey = (row) => `${numericLike(row?.model_type ?? row?.type) ?? ""}:${String(row?.model_id ?? row?.id ?? "")}`
 const rowsOf = (rows) => (Array.isArray(rows) ? rows : [])
 
 /**
@@ -90,10 +88,10 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
   const take = (rows, { robot, prefix }) => {
     const seen = new Set()
     for (const row of Array.isArray(rows) ? rows : []) {
-      const type = Number(row?.model_type ?? row?.type)
+      const type = numericLike(row?.model_type ?? row?.type)
       const modelId = String(row?.model_id ?? row?.id ?? "")
       const rawName = String(row?.model_name ?? row?.name ?? modelId ?? "").trim()
-      if (!Number.isFinite(type) || !modelId || !rawName) continue
+      if (!Number.isInteger(type) || !modelId || !rawName) continue
       const key = rowKey(row)
       if (seen.has(key) || taken.has(key)) continue
       seen.add(key)
@@ -118,9 +116,9 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
 
       // 免费模型用 sub_model_infos 带一个深度思考变体，独立成模型用户才能选。
       for (const sub of Object.values(row?.sub_model_infos ?? {})) {
-        const subType = Number(sub?.model_type)
+        const subType = numericLike(sub?.model_type)
         const subModelId = String(sub?.model_id ?? "")
-        if (!Number.isFinite(subType) || !subModelId) continue
+        if (!Number.isInteger(subType) || !subModelId) continue
         if (subType === type && subModelId === modelId) continue
         const subKey = `${subType}:${subModelId}`
         if (seen.has(subKey)) continue
@@ -147,11 +145,11 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
 }
 
 /** 未登录 / 拉取失败时的兜底目录（免费那一套）。 */
-export function staticModels() {
+export function staticModels({ staticConfig = false } = {}) {
   const models = {}
   const index = new Map()
   for (const [id, name, type, modelId, thinking] of STATIC_MODELS) {
-    models[id] = entry(id, name, thinking, { free: true, rate: null })
+    models[id] = entry(id, name, thinking, { free: true, rate: null }, { staticConfig })
     index.set(id, { id, name, type, modelId, robot: ROBOT.KB, thinking, free: true, rate: null })
   }
   return { models, index }

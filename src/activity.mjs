@@ -15,20 +15,19 @@
 //   这种情况下重试与换 body 都没用，如实说明并把「去客户端点一下」写进消息。
 
 import { ACTIVITY_FAIL_TTL_MS, ACTIVITY_TTL_MS, HISTORY_MAX_PAGE_SIZE } from "./constants.mjs"
-import { ImaError, postJson } from "./http.mjs"
+import { ImaError, numericLike, postJson } from "./http.mjs"
 import { beijingDay, beijingMidnight } from "./account.mjs"
 import { EP } from "./constants.mjs"
+import { accountCacheKey, accountIdentity } from "./identity.mjs"
 
 const num = (v) => {
-  const n = Number(v)
-  return Number.isFinite(n) ? n : 0
+  return numericLike(v) ?? 0
 }
 
 /** 0 是有效数字；只有缺失/空串/非数字才返回 null。 */
 const numOrNull = (v) => {
   if (v === undefined || v === null || v === "") return null
-  const n = Number(v)
-  return Number.isFinite(n) ? n : null
+  return numericLike(v)
 }
 
 // 跨热重载共享：插件重载后日历仍在缓存里，clearActivityCache 也能清到旧实例。
@@ -42,10 +41,10 @@ const state = (globalThis[STATE_KEY] ??= {
   activityInflight: new Map(),
 })
 const { cache, balanceCache, historyCache, balanceInflight, historyInflight, activityInflight } = state
-// 缓存键必须带 token：同一 uid 换了一张坏票时，不能复用旧票的成功余额，
-// 否则鉴权失败被缓存掩盖。uid 前缀用于按账号整体失效（续期轮换 token 后旧键清掉）。
-const uidOf = (account) => String(account?.uid || "").slice(0, 40)
-const keyOf = (account) => `${uidOf(account)}|${String(account?.access || "").slice(0, 40)}`
+// 缓存键必须带 token 指纹：同一 uid 换了一张坏票时，不能复用旧票的成功余额，
+// 否则鉴权失败被缓存掩盖。账号身份前缀用于按账号整体失效。
+const uidOf = (account) => accountIdentity(account)
+const keyOf = (account) => accountCacheKey(account)
 // 跨热重载缓存有界化：按插入序淘汰最旧，防多账号长期运行单调增长。
 const cap = (map, max = 64) => {
   while (map.size > max) {
@@ -178,6 +177,11 @@ export async function readActivity(account, { now = Date.now(), fetchImpl, signa
     let value
     try {
       const env = await postJson(EP.activityInfo, {}, account, { timeout: 15_000, fetchImpl, signal })
+      const known = [
+        env?.infos, env?.activities, env?.days, env?.list,
+        env?.data?.infos, env?.data?.activities, env?.data?.days, env?.data?.list,
+      ]
+      if (!known.some(Array.isArray)) throw new ImaError("ima 的活动日历响应没有按天数组", { kind: "shape" })
       const days = pickDayRows(env).map(normalizeDayRow)
       const today = beijingDay(now)
       value = {
@@ -230,8 +234,9 @@ export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAG
   const job = (async () => {
     try {
       const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout, fetchImpl, signal })
-      const rows = env?.records ?? env?.data?.records ?? env?.list ?? env?.data?.list ?? []
-      const value = Array.isArray(rows) ? rows : []
+      const rows = [env?.records, env?.data?.records, env?.list, env?.data?.list].find(Array.isArray)
+      if (!rows) throw new ImaError("ima 的流水响应没有 records 数组", { kind: "shape" })
+      const value = rows
       historyCache.set(key, { at: Date.now(), failed: false, value })
       cap(historyCache)
       return value
@@ -274,6 +279,7 @@ export function clearActivityCaches() {
 /** 今天的到账流水，按北京时间切日。 */
 export function todayGrants(rows, now = Date.now()) {
   const midnight = beijingMidnight(now)
+  const tomorrow = midnight + 86_400_000
   return (Array.isArray(rows) ? rows : [])
     .map((r) => {
       const rawTs = num(r?.ts ?? r?.time ?? r?.create_time)
@@ -286,7 +292,7 @@ export function todayGrants(rows, now = Date.now()) {
         raw: r,
       }
     })
-    .filter((r) => r.ts >= midnight)
+    .filter((r) => r.ts >= midnight && r.ts < tomorrow)
 }
 
 export const dailyGrants = (grants) => grants.filter((g) => /每日登录|每日福利|签到|登录福利/.test(g.title))
@@ -321,7 +327,18 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
         invalidateBalanceCache(account)
         return { ok: true, credit, message: msg, body, env, tried }
       }
+      // code 0 但字段不认识时结果未知。check_in 不是幂等端点，不能再换 body
+      // 连打多次；返回 ambiguous，让上层读流水复核是否到账。
       tried.push({ body, code: 0, status: 0, message: msg || "code 0 但没有确认到账" })
+      return {
+        ok: false,
+        ambiguous: true,
+        credit,
+        message: msg || "领取接口返回成功，但没有可识别的到账字段；请以流水复核",
+        body,
+        env,
+        tried,
+      }
     } catch (e) {
       tried.push({ body, code: e?.code ?? 0, status: e?.status ?? 0, message: String(e?.message ?? e) })
       if (e instanceof ImaError && (e.auth || e.busy)) throw e
@@ -335,7 +352,11 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
       if (e?.status === 404) {
         return { ok: false, missing: true, tried, message: String(e?.message ?? e) }
       }
-      // 1005（形状不对）等业务码换一档 body 再试
+      // 只有明确的「请求形状不对」才换下一档 body；其它业务错误直接收敛，
+      // 避免一次签到被放大成多次写请求。
+      if (!(e?.code === 1005 || /TYPE_UNSPECIFIED|shape|形状/i.test(String(e?.message ?? e)))) {
+        return { ok: false, tried, message: String(e?.message ?? e) }
+      }
     }
   }
   return { ok: false, tried, message: tried[tried.length - 1]?.message || "领取失败" }
@@ -400,7 +421,11 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
             : activity?.ok
               ? "活动日历没有今天的可领签到行"
               : "读取不到签到状态"
-  return { outcome: "failed", message: `签到未完成：${String(reason).slice(0, 180)}` }
+  return {
+    outcome: "failed",
+    ...(claim?.refused ? { actionRequired: true } : {}),
+    message: `签到未完成：${String(reason).slice(0, 180)}`,
+  }
 }
 
 export const _activity = { num, looksLikeDayRow }

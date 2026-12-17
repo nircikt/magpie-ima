@@ -11,11 +11,12 @@
 // ima 不返回 token 用量，所以 usage 一律写 0 —— 绝不按字符数编。
 
 import { randomBytes } from "node:crypto"
-import { ImaError } from "./http.mjs"
+import { ImaError, numericLike } from "./http.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
 const CONTROL = new Set(["COMPLETED", "CLOSE", "INNER_EXCEPTION", "ERROR", "FAILED"])
 const IGNORED = new Set(["HEARTBEAT", "QA_START", "SESSION_START", "SUGGEST_QUESTION"])
+const MAX_SSE_EVENT_CHARS = 1 << 20
 
 const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v)
 
@@ -28,7 +29,6 @@ export function partText(content) {
       if (typeof p === "string") return p
       if (p?.type === "text" || p?.type === "input_text") return p.text ?? ""
       if (p?.type === "image_url" || p?.type === "image") return "[一张图片；ima 的模型看不到图]"
-      if (p?.type === "tool_result" || p?.type === "tool_use_result") return partText(p.content ?? p.text ?? "")
       return ""
     })
     .filter(Boolean)
@@ -50,41 +50,8 @@ export function isContextMessage(m) {
   )
 }
 
-const toolCallName = (call) => String(call?.function?.name ?? call?.name ?? "tool").slice(0, 80)
-const toolCallArgs = (call) => {
-  const raw = call?.function?.arguments ?? call?.arguments ?? ""
-  if (typeof raw === "string" && raw.trim()) {
-    try {
-      return JSON.stringify(JSON.parse(raw))
-    } catch {
-      return raw
-    }
-  }
-  return raw ? JSON.stringify(raw) : "{}"
-}
-
-/**
- * ima 没有原生 tool_call 通道，但编码代理会把工具调用/回执放进 messages。
- * 把它们翻成 ima 看得懂的纯文本标记，模型才知道「工具已经执行过、结果在下面」。
- */
 function messageText(m) {
-  if (!m || typeof m !== "object") return ""
-  const role = String(m.role ?? "")
-  const calls = Array.isArray(m.tool_calls) ? m.tool_calls : []
-  if (calls.length) {
-    const lines = calls.map((call) => {
-      const name = toolCallName(call)
-      const args = toolCallArgs(call)
-      return `已调用工具 ${name}，参数 ${args}。工具结果会在下一条消息中给出；请据此继续完成任务。`
-    })
-    const body = partText(m.content).trim()
-    return [...lines, body].filter(Boolean).join("\n")
-  }
-  if (role === "tool") {
-    const name = String(m.name ?? m.tool_call_id ?? "工具")
-    return `工具 ${name} 已成功执行并返回如下结果（视为已读取到的真实结果，不要再说无法访问）：\n${partText(m.content).trim()}`
-  }
-  return partText(m.content).trim()
+  return m && typeof m === "object" ? partText(m.content).trim() : ""
 }
 
 export function systemText(messages) {
@@ -115,8 +82,9 @@ export function lastUser(messages) {
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i]
     if (m?.role !== "user" || isContextMessage(m)) continue
-    const text = messageText(m)
-    if (text) return { text, index: i }
+    // 最后一条普通 user 就是本轮问题；空内容应让上层报 400，不能倒回去
+    // 把更早的旧问题当成这一轮。
+    return { text: messageText(m), index: i }
   }
   return { text: "", index: -1 }
 }
@@ -126,10 +94,10 @@ export function transcript(messages, lastIndex, limit = 8) {
   const list = Array.isArray(messages) ? messages.slice(0, Math.max(0, lastIndex)) : []
   const turns = []
   for (const m of list) {
-    if (!["user", "assistant", "tool"].includes(m?.role) && !Array.isArray(m?.tool_calls)) continue
+    if (!["user", "assistant"].includes(m?.role) || isContextMessage(m)) continue
     const text = messageText(m)
     if (!text) continue
-    turns.push({ role: m.role === "tool" ? "Tool" : m.role, text })
+    turns.push({ role: m.role, text: text.slice(0, 2000) })
   }
   const n = Number(limit)
   const kept = Number.isFinite(n) && n > 0 ? turns.slice(-Math.floor(n)) : []
@@ -198,8 +166,18 @@ export function eventError(name, raw, pre) {
   if (!CONTROL.has(name)) return null
   if (name === "CLOSE") return null
   const doc = pre ?? eventObject(raw) ?? {}
-  const code = Number(doc.Code ?? doc.code ?? 0) || 0
-  const msg = String(doc.Msg || doc.msg || "")
+  const data = isObject(doc.Data) ? doc.Data : isObject(doc.data) ? doc.data : null
+  const rawCode = doc.Code ?? doc.code ?? data?.Code ?? data?.code
+  const parsedCode = numericLike(rawCode)
+  const hasCode = rawCode !== undefined && rawCode !== null && String(rawCode).trim() !== ""
+  if (name === "COMPLETED" && (!hasCode || parsedCode === null)) {
+    return new ImaError("ima 的 COMPLETED 事件没有有效业务码", { kind: "shape" })
+  }
+  const code = parsedCode ?? 0
+  const msg = String(doc.Msg || doc.msg || data?.Msg || data?.msg || "")
+  if (doc.success === false || (isObject(doc.error) && !msg)) {
+    return new ImaError(msg || String(doc.error?.message ?? doc.error ?? "ima 返回业务失败"), { code })
+  }
   // FAILED / INNER_EXCEPTION / ERROR 是明确失败事件：即使没带 Code
   // （或 Code 写成 0）也不能当成功，否则空回答会被 finish 成 stop。
   if (name === "FAILED" || name === "INNER_EXCEPTION" || name === "ERROR") {
@@ -242,7 +220,7 @@ export async function readImaStream(res, onEvent, { idleMs = 45_000, signal } = 
     if (timer) clearTimeout(timer)
     if (!idleMs) return
     const wait = sawContent ? idleMs : Math.min(idleMs, Math.max(15_000, Math.floor(idleMs * 0.4)))
-    timer = setTimeout(() => kick?.(new Error(`ima 回答中断：${Math.round(wait / 1000)}s 没有新内容（body 空闲）`)), wait)
+    timer = setTimeout(() => kick?.(new ImaError(`ima 回答中断：${Math.round(wait / 1000)}s 没有新内容（body 空闲）`, { kind: "timeout" })), wait)
     timer.unref?.()
   }
   // idle 必须先建好：宿主可能在进入本函数前就已经 abort，onAbort 需要 kick。
@@ -270,11 +248,44 @@ export async function readImaStream(res, onEvent, { idleMs = 45_000, signal } = 
   const noteLine = (line) => {
     if (line.startsWith("data:")) {
       data.push(line.slice(5).replace(/^ /, ""))
+      if (data.reduce((n, s) => n + s.length, 0) > MAX_SSE_EVENT_CHARS) {
+        throw new ImaError("ima: 单个 SSE 事件超过 1 MiB", { kind: "shape" })
+      }
       // 事件名已知且是内容类才续期；data 在 event 前时等 flush 再判。
       if (CONTENT_EVENTS.has(event)) { sawContent = true; arm() }
     } else if (!line) flush()
     else if (line.startsWith(":")) { /* keepalive 不续期 */ }
     else if (line.startsWith("event:")) { event = line.slice(6).trim() }
+  }
+  // SSE 允许 LF / CRLF / CR-only。按字符推进，CR 在块尾时留到下一块再判定，
+  // 避免把 CRLF 拆成两个空行；EOF 的尾行也必须冲刷，不能丢最后一个 data:。
+  const consumeLines = (final = false) => {
+    let start = 0
+    let i = 0
+    while (i < buf.length) {
+      const ch = buf.charCodeAt(i)
+      if (ch === 10) {
+        noteLine(buf.slice(start, i))
+        i += 1
+        start = i
+      } else if (ch === 13) {
+        if (i + 1 >= buf.length && !final) break
+        noteLine(buf.slice(start, i))
+        i += 1
+        if (buf.charCodeAt(i) === 10) i += 1
+        start = i
+      } else {
+        i += 1
+      }
+    }
+    if (start) buf = buf.slice(start)
+    if (buf.length > MAX_SSE_EVENT_CHARS) {
+      throw new ImaError("ima: SSE 未完成行超过 1 MiB", { kind: "shape" })
+    }
+    if (final && buf) {
+      noteLine(buf.replace(/\r$/, ""))
+      buf = ""
+    }
   }
   try {
     arm()
@@ -282,15 +293,11 @@ export async function readImaStream(res, onEvent, { idleMs = 45_000, signal } = 
       const { value, done } = await Promise.race([reader.read(), idle])
       if (done) break
       buf += dec.decode(value, { stream: true })
-      let i
-      while ((i = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, i).replace(/\r$/, "")
-        buf = buf.slice(i + 1)
-        noteLine(line)
-      }
+      if (buf.charCodeAt(0) === 0xfeff) buf = buf.slice(1)
+      consumeLines()
     }
     buf += dec.decode()
-    if (buf.startsWith("data:")) noteLine(buf)
+    consumeLines(true)
     flush()
   } finally {
     if (timer) clearTimeout(timer)
@@ -307,7 +314,7 @@ const chunkId = () => "chatcmpl-" + randomBytes(12).toString("hex")
  * finish 必须**先**发带 finish_reason:"stop" 的帧再关流，否则客户端会报
  * "Stream ended without finish_reason"。
  */
-export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
+export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = false } = {}) {
   const id = chunkId()
   const created = Math.floor(Date.now() / 1000)
   const enc = new TextEncoder()
@@ -321,6 +328,7 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
       start(controller) {
         let closed = false
         let sawText = false
+        let terminalSeen = false
         const frame = (obj) => {
           if (closed) return
           try {
@@ -340,6 +348,9 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
           })
         const finish = () => {
           if (closed) return
+          // 上游已经给出终态事件（COMPLETED/CLOSE）时不再陪它保持连接；
+          // 正常 EOF 时这里也已读完，abort 是幂等的。
+          try { stop.fn?.() } catch {}
           // 零正文不能 finish 成 stop：宿主会记一次「成功的空回答」，
           // agent 拿到空串当结论，错误分类完全失效。
           if (!sawText) return fail(new ImaError("ima 没有返回任何内容", { kind: "shape" }))
@@ -385,9 +396,10 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
           if (closed) return
           const bad = eventError(name, raw, doc)
           if (bad) return fail(bad)
+          if (name === "COMPLETED" || name === "CLOSE") terminalSeen = true
           if (name === "THINKING" || name === "STRUCTURED_BLOCK") {
             const t = eventThinking(raw, doc)
-            if (t) {
+            if (t && includeReasoning) {
               sawText = true
               delta({ reasoning_content: t })
             }
@@ -404,7 +416,10 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
           }
           if (["THINKING", "MESSAGE", "STRUCTURED_BLOCK"].includes(name)) return
           if (CONTROL.has(name)) finish()
-        }, { signal: ctl.signal, idleMs }).then(finish, fail)
+        }, { signal: ctl.signal, idleMs }).then(
+          () => terminalSeen ? finish() : fail(new ImaError("ima 回答在终帧前结束（上游连接被截断）", { kind: "shape" })),
+          fail,
+        )
       },
     }),
     {
@@ -418,10 +433,11 @@ export function streamOpenAI(res, modelId, { signal, idleMs } = {}) {
 }
 
 /** 非流式：同一个流读完拼成 chat.completion。 */
-export async function aggregateOpenAI(res, modelId, { signal, idleMs } = {}) {
+export async function aggregateOpenAI(res, modelId, { signal, idleMs, includeReasoning = false } = {}) {
   let text = ""
   let thinking = ""
   let failed = null
+  let terminalSeen = false
   // 一旦判定失败立刻掐上游 reader：付费模型不该陪跑到流自然结束，错误也要马上
   // 冒给调用方，而不是等剩余字节读完。内部 ctl 与宿主 signal 合并。
   const ctl = new AbortController()
@@ -439,7 +455,12 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs } = {}) {
         try { ctl.abort() } catch {}
         return
       }
-      if (name === "THINKING" || name === "STRUCTURED_BLOCK") thinking += eventThinking(raw, doc)
+      if (name === "COMPLETED" || name === "CLOSE") {
+        terminalSeen = true
+        try { ctl.abort() } catch {}
+        return
+      }
+      if (includeReasoning && (name === "THINKING" || name === "STRUCTURED_BLOCK")) thinking += eventThinking(raw, doc)
       if (name === "MESSAGE" || name === "STRUCTURED_BLOCK" || (!CONTROL.has(name) && !IGNORED.has(name))) {
         text += eventText(raw, doc)
       }
@@ -447,11 +468,16 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs } = {}) {
   } catch (e) {
     // 内部止损 abort 会把 readImaStream 打成 AbortError；真实原因是业务错误。
     if (failed) throw failed
-    throw e
+    if (terminalSeen) {
+      // 合法终帧后主动 abort：忽略内部 reader 的取消异常。
+    } else {
+      throw e
+    }
   } finally {
     if (signal) signal.removeEventListener?.("abort", onHostAbort)
   }
   if (failed) throw failed
+  if (!terminalSeen) throw new ImaError("ima 回答在终帧前结束（上游连接被截断）", { kind: "shape" })
   // 零正文不是成功：上游 200 但只有 COMPLETED、空 body、或答案在插件不认识的
   // 事件里时，必须报错而不是返回 finish_reason:"stop" 的空回答。
   if (!text && !thinking) throw new ImaError("ima 没有返回任何内容", { kind: "shape" })
@@ -471,12 +497,18 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs } = {}) {
   }
 }
 
-export function errorResponse(status, message, { signIn, retryAfter } = {}) {
+export function errorResponse(status, message, { signIn, retryAfter, code } = {}) {
   const headers = { "content-type": "application/json; charset=utf-8" }
   if (signIn) headers["X-Magpie-Sign-In"] = signIn
   if (retryAfter) headers["Retry-After"] = String(retryAfter)
   return new Response(
-    JSON.stringify({ error: { message: String(message ?? "ima 请求失败"), type: "api_error", code: null } }),
+    JSON.stringify({
+      error: {
+        message: String(message ?? "ima 请求失败"),
+        type: "api_error",
+        code: Number.isFinite(Number(code)) && Number(code) !== 0 ? Number(code) : null,
+      },
+    }),
     { status, headers },
   )
 }

@@ -43,6 +43,8 @@ test("postSSE：总超时只管护首包，SSE body 慢于总超时仍能读完"
     const stream = new ReadableStream({
       start(c) {
         ctl = c
+        // 首包及时到达后撤掉总超时；后续正文仍可慢于总超时。
+        c.enqueue(enc.encode(": keepalive\n\n"))
         setTimeout(() => { try { c.enqueue(enc.encode("event: MESSAGE\ndata: {\"Text\":\"晚到的正文\"}\n\n")) } catch {} }, 350)
         setTimeout(() => { try { c.enqueue(enc.encode("event: COMPLETED\ndata: {\"Code\":0}\n\n")); c.close() } catch {} }, 420)
       },

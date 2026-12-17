@@ -22,6 +22,15 @@ import {
 const TIMEOUT = { short: 15_000, normal: 30_000, qa: 10 * 60_000 }
 
 const truncate = (s, n = 240) => String(s ?? "").replace(/\s+/g, " ").slice(0, n)
+const stripBom = (s) => String(s ?? "").replace(/^\uFEFF/, "")
+
+/** 业务数字只认 number 和可解析的数字字符串；boolean/数组不能洗成 1/0。 */
+export function numericLike(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null
+  if (typeof value !== "string" || !value.trim()) return null
+  const n = Number(value.trim())
+  return Number.isFinite(n) ? n : null
+}
 
 /** ima 的 x-ima-bkn：djb2 变体，由 IMA-TOKEN 现算，不能缓存或抄。 */
 export function bkn(token) {
@@ -46,9 +55,10 @@ export function cookieField(cookie, name) {
 /** 把 cookie 文本里的某个字段替换成新值（没有就追加）。 */
 export function withCookieField(cookie, name, value) {
   const c = String(cookie ?? "")
+  const safe = String(value ?? "").replace(/[\r\n;]/g, "")
   const re = new RegExp(`(^|;)\\s*${name}\\s*=\\s*[^;]*`, "i")
-  if (re.test(c)) return c.replace(re, `$1 ${name}=${value}`).replace(/^;\s*/, "")
-  return c ? `${c.replace(/;\s*$/, "")}; ${name}=${value}` : `${name}=${value}`
+  if (re.test(c)) return c.replace(re, (_match, prefix) => `${prefix} ${name}=${safe}`).replace(/^;\s*/, "")
+  return c ? `${c.replace(/;\s*$/, "")}; ${name}=${safe}` : `${name}=${safe}`
 }
 
 /**
@@ -147,6 +157,7 @@ export function isAuthFailure(err) {
 }
 
 function envelope(text, status, url) {
+  text = stripBom(text)
   let env = null
   try {
     env = JSON.parse(text)
@@ -162,8 +173,8 @@ function envelope(text, status, url) {
   if (!hasCode || env.code == null && env.Code == null) {
     throw new ImaError(`ima: ${shortUrl(url)} 返回的业务信封没有 code（${truncate(text, 160)}）`, { status, kind: "shape" })
   }
-  const code = Number(env.code ?? env.Code)
-  if (!Number.isFinite(code)) {
+  const code = numericLike(env.code ?? env.Code)
+  if (code === null) {
     throw new ImaError(`ima: ${shortUrl(url)} 的业务码不是数字（${truncate(text, 160)}）`, { status, kind: "shape" })
   }
   if (code !== 0) {
@@ -212,8 +223,15 @@ async function send(url, init, fetchImpl) {
     const cause = e?.cause?.code || e?.cause?.message || e?.code || e?.name || ""
     const why = String(e?.message || cause || "fetch failed")
     const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || ""
+    const proxyHost = (() => {
+      try {
+        return proxy ? new URL(proxy).host : ""
+      } catch {
+        return ""
+      }
+    })()
     const hint = NET_HINTS.test(`${why} ${cause}`)
-      ? `（网络不通，不是登录失效${cause ? `：${truncate(cause, 60)}` : ""}${proxy ? `；本机代理 ${truncate(proxy, 60)}` : ""}）`
+      ? `（网络不通，不是登录失效${cause ? `：${truncate(cause, 60)}` : ""}${proxyHost ? `；本机代理 ${truncate(proxyHost, 60)}` : ""}）`
       : ""
     throw new ImaError(`ima: ${shortUrl(url)} 连不上${hint}：${truncate(why, 120)}`, { kind: "network" })
   }
@@ -246,6 +264,20 @@ function ensureNotAborted(url, signal) {
 
 // 响应体上限：代理回 10MB HTML 错误页时不能整块读进内存。SSE 直通分支不受影响。
 const MAX_BODY_BYTES = 8 * 1024 * 1024
+
+function readError(e, url) {
+  if (e?.name === "TimeoutError") {
+    return new ImaError(`ima: ${shortUrl(url)} 请求超时`, { kind: "timeout" })
+  }
+  if (e?.name === "AbortError") {
+    return Object.assign(new ImaError(`ima: ${shortUrl(url)} 请求已取消`, { kind: "abort" }), {
+      cancelled: true,
+      name: "AbortError",
+    })
+  }
+  return e
+}
+
 async function cappedText(res, url) {
   const declared = Number(res.headers.get("content-length") ?? 0)
   if (declared > MAX_BODY_BYTES) {
@@ -258,7 +290,13 @@ async function cappedText(res, url) {
   let total = 0
   try {
     for (;;) {
-      const { value, done } = await reader.read()
+      let next
+      try {
+        next = await reader.read()
+      } catch (e) {
+        throw readError(e, url)
+      }
+      const { value, done } = next
       if (done) break
       total += value.byteLength
       if (total > MAX_BODY_BYTES) {
@@ -280,14 +318,14 @@ export async function postJson(url, body, account, opts = {}) {
     body: JSON.stringify(body ?? {}),
     signal: signalFor(opts.timeout ?? TIMEOUT.normal, opts.signal),
   }, opts.fetchImpl)
-  const text = await cappedText(res, url)
+  const text = stripBom(await cappedText(res, url))
   if (!res.ok) {
     let code = res.status
     let msg = ""
     try {
       const j = JSON.parse(text)
-      code = Number(j?.code ?? j?.Code ?? 0) || res.status
-      msg = String(j?.msg ?? j?.Msg ?? "")
+      code = numericLike(j?.code ?? j?.Code) ?? res.status
+      msg = String(j?.msg ?? j?.Msg ?? j?.error?.message ?? j?.message ?? "")
     } catch {
       msg = truncate(text)
     }
@@ -327,6 +365,95 @@ function envelopeToSSE(text, status, url) {
   })
 }
 
+/**
+ * 读取 SSE 首块，做一次有界形状判定：
+ * - 首块其实是 JSON 业务信封：按 JSON 路径抛真实错误或归一成 SSE；
+ * - 首事件已经是 COMPLETED/ERROR 等错误终帧：在返回 200 前抛 ImaError；
+ * - 正常 SSE：把首块拼回流里，后续字节保持流式。
+ */
+async function peekSSE(res, url) {
+  const reader = res.body?.getReader()
+  if (!reader) throw new ImaError("ima: 问答接口没有响应体", { status: res.status, kind: "shape" })
+  let first
+  try {
+    first = await reader.read()
+  } catch (e) {
+    throw readError(e, url)
+  }
+  if (first.done) throw new ImaError("ima: 问答接口返回了空响应", { status: res.status, kind: "shape" })
+  const dec = new TextDecoder()
+  let head = dec.decode(first.value, { stream: true })
+  const clean = stripBom(head)
+  if (clean.trimStart().startsWith("{")) {
+    let text = clean
+    let total = first.value.byteLength
+    for (;;) {
+      let next
+      try {
+        next = await reader.read()
+      } catch (e) {
+        throw readError(e, url)
+      }
+      const { value, done } = next
+      if (done) break
+      total += value.byteLength
+      if (total > MAX_BODY_BYTES) {
+        reader.cancel().catch(() => {})
+        throw new ImaError("ima: 问答接口 JSON 信封过大", { status: res.status, kind: "shape" })
+      }
+      text += dec.decode(value, { stream: true })
+    }
+    text += dec.decode()
+    return envelopeToSSE(text, res.status, url)
+  }
+
+  const event = /(?:^|[\r\n])event:\s*([^\r\n]+)/.exec(clean)?.[1]?.trim() ?? ""
+  const raw = [...clean.matchAll(/(?:^|[\r\n])data:\s*([^\r\n]*)/g)].map((m) => m[1])
+  if (["COMPLETED", "ERROR", "FAILED", "INNER_EXCEPTION"].includes(event)) {
+    let body = null
+    try {
+      body = JSON.parse(raw.join("\n"))
+    } catch {}
+    if (event !== "COMPLETED") {
+      reader.cancel().catch(() => {})
+      throw new ImaError(`ima 返回了 ${event} 事件`, { code: numericLike(body?.Code ?? body?.code) ?? 0, kind: "shape" })
+    }
+    const code = numericLike(body?.Code ?? body?.code) ?? 0
+    if (code !== 0) {
+      reader.cancel().catch(() => {})
+      throw new ImaError(String(body?.Msg ?? body?.msg ?? `ima 返回 code ${code}`), { code, kind: "biz" })
+    }
+    if (event === "COMPLETED") {
+      reader.cancel().catch(() => {})
+      throw new ImaError("ima: 问答接口在首帧就结束，没有正文", { status: res.status, kind: "shape" })
+    }
+  }
+
+  return new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(first.value)
+        ;(async () => {
+          try {
+            for (;;) {
+              const { value, done } = await reader.read()
+              if (done) break
+              controller.enqueue(value)
+            }
+            controller.close()
+          } catch (e) {
+            controller.error(e)
+          }
+        })()
+      },
+      cancel(reason) {
+        reader.cancel(reason).catch(() => {})
+      },
+    }),
+    { status: res.status, headers: res.headers },
+  )
+}
+
 /** 一个 SSE POST。返回未读的 Response，事件由 chat.mjs 读。 */
 export async function postSSE(url, body, account, opts = {}) {
   ensureNotAborted(url, opts.signal)
@@ -346,12 +473,15 @@ export async function postSSE(url, body, account, opts = {}) {
       signal,
     }, opts.fetchImpl)
     if (!res.ok) {
-      const text = await cappedText(res, url).catch(() => "")
+      const text = stripBom(await cappedText(res, url))
       let code = res.status
+      let detail = truncate(text)
       try {
-        code = Number(JSON.parse(text)?.code ?? 0) || code
+        const body = JSON.parse(text)
+        code = numericLike(body?.code ?? body?.Code) ?? code
+        detail = String(body?.msg ?? body?.Msg ?? body?.error?.message ?? body?.message ?? detail)
       } catch {}
-      throw Object.assign(new ImaError(`ima: HTTP ${res.status} ${truncate(text)}`.trim(), { code, status: res.status, kind: "http" }), {
+      throw Object.assign(new ImaError(`ima: HTTP ${res.status} ${detail}`.trim(), { code, status: res.status, kind: "http" }), {
         retryAfter: retryAfterOf(res),
       })
     }
@@ -360,11 +490,20 @@ export async function postSSE(url, body, account, opts = {}) {
     // 问答阻塞到流结束）；非 SSE 才读 body，首字符是 { 就过 envelope() 归一。
     const contentType = String(res.headers.get("content-type") ?? "").toLowerCase()
     if (contentType.includes("text/event-stream")) {
+      const peeked = await peekSSE(res, url)
       clearTimeout(timer) // 首包已到：撤掉总超时，长回答不再被中途掐断
-      return res
+      return peeked
     }
-    const text = await cappedText(res, url).catch(() => "")
+    const text = stripBom(await cappedText(res, url))
     if (/^\s*\{/.test(text)) return envelopeToSSE(text, res.status, url)
+    // content-type 可能是 application/json / text-plain / 空；正文有 SSE 帧时
+    // 按形状兜底，避免把真实回答误判成「非 SSE 内容」。
+    if (/^(?:event|data|id|retry):/m.test(text) || text.trim() === "[DONE]") {
+      return new Response(text, {
+        status: 200,
+        headers: { "content-type": "text/event-stream; charset=utf-8" },
+      })
+    }
     // 非 SSE、非 JSON：代理错误页 / 空 body / 纯文本。以前原样包回，读流看不到
     // 任何 data: 行，最后被 finish 成「成功的空回答」。这里必须在入口报错。
     throw new ImaError(
@@ -378,4 +517,4 @@ export async function postSSE(url, body, account, opts = {}) {
   }
 }
 
-export const _http = { TIMEOUT, truncate, shortUrl, envelope, send, isAuthFailure }
+export const _http = { TIMEOUT, truncate, shortUrl, envelope, send, isAuthFailure, numericLike, stripBom }

@@ -28,11 +28,12 @@ test("模型 id 冲突：三条同名同类型不同 model_id 的行都要保留
   assert.ok(new Set([...index.values()].map((m) => m.modelId)).size === 3)
 })
 
-test("模型条目契约：顶层 tool_call/toolcall/attachment/modalities 与 capabilities 都要写", () => {
+test("模型条目契约：动态目录只写 toolcall:false，不伪造工具能力", () => {
   const { models } = buildCatalog([{ model_type: 1, model_id: "a", model_name: "X" }], [])
   const m = Object.values(models)[0]
-  assert.equal(m.tool_call, true)
-  assert.equal(m.toolcall, true)
+  assert.equal(m.toolcall, false)
+  assert.equal(m.tool_call, undefined, "动态目录不应同时写静态形态的 tool_call")
+  assert.equal(m.capabilities.toolcall, false)
   assert.equal(m.attachment, false)
   assert.deepEqual(m.modalities, { input: ["text"], output: ["text"] })
   assert.equal(m.capabilities.input.text, true)

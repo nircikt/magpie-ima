@@ -1,15 +1,15 @@
 {
   "name": "magpie-ima",
-  "version": "1.0.16",
-  "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动查询、每日福利签到、同包本机文件工具。",
+  "version": "1.0.17",
+  "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。",
   "type": "module",
   "main": "index.mjs",
   "exports": "./index.mjs",
   "files": [
     "index.mjs",
     "src",
-    "src/file-tools.mjs",
     "scripts",
+    "docs",
     "README.md",
     "LICENSE",
     "NOTICE.md",
@@ -42,7 +42,7 @@
     "name": "ima",
     "summary": {
       "en": "ima (Tencent ima.copilot): QR login, free & Copilot models, quota/activity queries, daily check-in.",
-      "zh": "ima（腾讯 ima.copilot）：扫码登录、免费与 Copilot 模型、算力与活动查询、每日福利签到、本机文件工具。"
+      "zh": "ima（腾讯 ima.copilot）：扫码登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。"
     },
     "icon": "https://ima.qq.com/favicon.ico",
     "maxConcurrency": 2,
@@ -69,23 +69,8 @@
       },
       "claimDaily": {
         "type": "boolean",
-        "title": "额度面板读取时顺手领每日福利",
+        "title": "签到时尝试自动领取每日福利",
         "default": true
-      },
-      "fileTools": {
-        "type": "boolean",
-        "title": "启用本机文件工具（默认开）",
-        "default": true
-      },
-      "fileRoots": {
-        "type": "string",
-        "title": "文件工具允许目录（默认空=当前工作目录）",
-        "default": ""
-      },
-      "maxFileChars": {
-        "type": "string",
-        "title": "文件工具单次返回上限字符（默认 20000）",
-        "default": "20000"
       }
     }
   }

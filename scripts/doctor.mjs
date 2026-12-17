@@ -13,9 +13,10 @@
 import { homedir } from "node:os"
 import { connect } from "node:net"
 import { pathToFileURL } from "node:url"
+import { createHash } from "node:crypto"
 
 const { HOST, PROVIDER } = await import("../src/constants.mjs")
-const { recordOf, beijingDay, saveSeed } = await import("../src/account.mjs")
+const { recordOf, beijingDay } = await import("../src/account.mjs")
 const { localCandidates, importLocalLogin } = await import("../src/login-local.mjs")
 const { readModels } = await import("../src/endpoints.mjs")
 const { readBalance, readActivity, readHistory, todayGrants, dailyGrants, clearActivityCache } = await import("../src/activity.mjs")
@@ -23,7 +24,7 @@ const { ImaPlugin } = await import("../index.mjs")
 
 const mask = (s) => {
   const v = String(s ?? "")
-  return v ? `${v.slice(0, 6)}…(${v.length})` : "(空)"
+  return v ? `sha256:${createHash("sha256").update(v).digest("hex").slice(0, 8)}…(${v.length})` : "(空)"
 }
 
 /** 探一个 TCP 端口：宿主给插件注入的代理死没死，比猜「token 过期」快得多。 */
@@ -102,7 +103,7 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     const seedAccount = importLocalLogin()
     if (seedAccount) {
       account = seedAccount
-      from = seedAccount.source || "seed"
+      from = String(seedAccount.source || "seed").split(":")[0]
     }
   } catch (e) {
     add("读登录态", false, String(e?.message ?? e))
@@ -185,7 +186,7 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     if (doCheckin) {
       const r = await plugin.auth.checkin(async () => recordOf(account), { id: PROVIDER })
       add("签到（实跑）", r.outcome === "claimed" || r.outcome === "done", `${r.outcome} · ${r.message}`)
-      if (r.outcome === "claimed" || r.outcome === "done") saveSeed(account)
+      // 签到可能触发 token 轮换；不要把 doctor 启动时的旧 account 再写回种子。
     } else {
       add("签到（只读）", null, "加 --checkin 才会真的去领")
     }

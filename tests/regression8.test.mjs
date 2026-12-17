@@ -98,12 +98,13 @@ test("A3：上游 HTTP 429 → 429 落 failCredit（rate+credit+broke）", async
   classify("http429", r.message, r.retryAfter)
 })
 
-test("A3：上游 402 欠费分支保持 credit+broke，retryAfter 30", async () => {
+test("AK6：上游 402 欠费分支保留终局状态，不带 Retry-After", async () => {
   const r = await chatError(qaStub(jsonRes({ code: 402, msg: "账户欠费" }, 402)))
-  assert.equal(r.status, 429)
+  assert.equal(r.status, 402)
   assert.ok(BROKE.test(r.message), `应含欠费词：${r.message}`)
   assert.ok(CREDIT.test(r.message), `应含 credit 词：${r.message}`)
-  assert.equal(r.retryAfter, "30")
+  assert.equal(r.retryAfter, null)
+  assert.equal(r.signIn, "kept")
 })
 
 test("A3：流式错误帧 busy 提示同口径（rate+credit+broke）", async () => {

@@ -128,9 +128,9 @@ test("上游 HTTP 429 → 429 措辞同时命中 rate+credit+broke（failCredit 
   assert.ok(retryAfter, `429 必须自带 Retry-After：${retryAfter}`)
 })
 
-test("上游 HTTP 402 → 429 欠费措辞：命中 broke（failCredit 立即透传）", async () => {
+test("上游 HTTP 402 → 402 终局欠费措辞，不强制退避", async () => {
   const { status, message } = await chatErrorBody(qaStub(jsonRes({ code: 402, msg: "账户欠费" }, 402)))
-  assert.equal(status, 429)
+  assert.equal(status, 402)
   assert.ok(BROKE.test(message), `应含欠费词：${message}`)
 })
 

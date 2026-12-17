@@ -19,7 +19,7 @@ after(async () => {
   try { rmSync(TEST_HOME, { recursive: true, force: true }) } catch {}
 })
 
-test("agent 上下文：system-reminder、工具调用、工具结果都进入 ima question", async () => {
+test("agent 上下文：system-reminder 与工作区规则进入 ima question", async () => {
   const plugin = await ImaPlugin({})
   const auth = {
     type: "oauth",
@@ -32,8 +32,7 @@ test("agent 上下文：system-reminder、工具调用、工具结果都进入 i
   const messages = [
     { role: "system", content: "<system-reminder>工作区规则：只改 outputs。</system-reminder>" },
     { role: "user", content: "读取 README.md" },
-    { role: "assistant", content: "", tool_calls: [{ id: "call-1", function: { name: "read_file", arguments: '{"path":"README.md"}' } }] },
-    { role: "tool", tool_call_id: "call-1", content: "# magpie-ima\nplugin intro" },
+    { role: "assistant", content: "收到" },
     { role: "user", content: "总结文件" },
   ]
   const res = await loader.fetch(`${mock.url}/chat/completions`, {
@@ -46,8 +45,6 @@ test("agent 上下文：system-reminder、工具调用、工具结果都进入 i
   assert.ok(qa, "应有一次 assistant/qa 请求")
   const question = qa.body.question
   assert.match(question, /工作区规则/)
-  assert.match(question, /已调用工具 read_file/)
-  assert.match(question, /工具 call-1 已成功执行/)
-  assert.match(question, /# magpie-ima/)
+  assert.doesNotMatch(question, /tool_calls|已调用工具|工具 call-1/)
   assert.match(question, /总结文件/)
 })

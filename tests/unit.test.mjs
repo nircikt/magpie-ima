@@ -126,6 +126,7 @@ test("withCookieField 替换与追加", () => {
   assert.equal(withCookieField("A=1; B=2", "B", "9"), "A=1; B=9")
   assert.equal(withCookieField("A=1", "C", "3"), "A=1; C=3")
   assert.equal(withCookieField("", "C", "3"), "C=3")
+  assert.equal(withCookieField("A=1", "B", "x$&$1;evil"), "A=1; B=x$&$1evil", "替换串与分号不能注入")
 })
 
 // ─── 模型目录 ────────────────────────────────────────────────────────────────
@@ -209,17 +210,25 @@ test("客户端塞进 user 消息里的上下文要原样带入", () => {
   assert.match(conversationOf(messages, "sid"), /^session:sid$/)
 })
 
-test("工具调用与工具回执要转成 ima 能读懂的纯文本", () => {
+test("最后一条普通 user 为空时返回空问题，不倒回旧问题", () => {
+  const messages = [
+    { role: "user", content: "旧问题" },
+    { role: "user", content: "" },
+  ]
+  assert.equal(lastUser(messages).text, "")
+  assert.equal(lastUser(messages).index, 1)
+})
+
+test("历史不伪装工具通道，只保留普通 user/assistant 文本", () => {
   const messages = [
     { role: "system", content: "你是编码代理" },
     { role: "assistant", content: "", tool_calls: [{ id: "c1", function: { name: "read_file", arguments: '{"path":"README.md"}' } }] },
     { role: "tool", tool_call_id: "c1", content: "# magpie-ima" },
     { role: "user", content: "总结文件" },
   ]
-  const carried = transcript(messages, 3, 8)
-  assert.match(carried, /已调用工具 read_file/)
-  assert.match(carried, /工具 c1 已成功执行/)
-  assert.match(carried, /# magpie-ima/)
+  const carried = transcript(messages, 4, 8)
+  assert.doesNotMatch(carried, /read_file|tool_calls|工具 c1|# magpie-ima/)
+  assert.match(carried, /总结文件/)
 })
 
 // ─── 活动与签到 ──────────────────────────────────────────────────────────────
@@ -244,6 +253,7 @@ test("流水按北京时间切今天", () => {
   const grants = todayGrants(rows, now)
   assert.equal(grants.length, 1)
   assert.equal(dailyGrants(grants)[0].amount, 50)
+  assert.equal(todayGrants([{ title: "x", amount: 1, ts: now + 8 * 86400_000 }], now).length, 0, "未来时间不算今天")
 })
 
 test("签到判定：六种情况各自的 outcome", () => {

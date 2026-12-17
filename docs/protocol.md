@@ -31,6 +31,17 @@ user-agent:   okhttp/4.12.0                        ← ima 客户端自己的 UA
 空字段不要出现：ima 对空字段比缺字段更敏感。粘贴来的原始 cookie 要整段留着，
 只替换 `IMA-TOKEN` / `IMA-REFRESH-TOKEN`，否则会丢掉插件不认识的字段。
 
+## Provider 能力边界
+
+ima 的问答端点只接受一个 `question` 字符串，没有原生 `tools` /
+`tool_calls` 协议。因此插件是 provider-only：
+
+- 不注册同包 `tool` 钩子，不提供本机文件读写；
+- `config` 静态模型只声明 `tool_call:false`，`provider.models` 动态模型只声明
+  `toolcall:false`，`capabilities.toolcall` 也为 `false`；
+- 历史里的 `system` / `developer` / 工作区上下文仍按文本带入，但不会把
+  `tool_calls` 伪装成 ima 的回答，也不会把文本标记转成客户端的工具调用。
+
 ## 错误码
 
 | code | 含义 | 处理 |
@@ -80,7 +91,8 @@ curl -sS -X POST https://ima.qq.com/cgi-bin/daily_login_activity/sign -d '{}'
 
 1. 流水里今天已有福利 → `done`，金额取自流水（服务端的钱，不是我们领的）；
 2. 活动日历说今天可领 → 调 `check_in`；成功 `claimed`；
-3. 被 403 → `failed`，消息里写清「打开 ima 客户端点一次，插件会在流水里复核」；
+3. 被 403 → 旧宿主记 `failed`；支持 `checkinActionRequired` 的新宿主记
+   `action_required` 并给次日零点 `until`，消息里写清「打开 ima 客户端点一次，插件会在流水里复核」；
 4. 日历说已过期/已领 → `ineligible` / `done`；
 5. 什么都读不到 → `failed`（可重试）。
 
@@ -98,6 +110,11 @@ curl -sS -X POST https://ima.qq.com/cgi-bin/daily_login_activity/sign -d '{}'
 | `HEARTBEAT` / `QA_START` / `SESSION_START` / `CLOSE` | 控制事件 |
 
 ima 不返回 token 用量，所以 OpenAI 的 `usage` 一律写 0。
+
+解析层按 SSE 规范处理 LF / CRLF / CR-only 行尾和 EOF 尾帧；HTTP
+`content-type` 可能被代理错误标成 JSON / text-plain，正文出现 `event:` /
+`data:` 时按 SSE 形状兜底。`200 + {code:41}` 这类 JSON 业务信封仍按错误处理，
+不能变成空回答。
 
 ## 前端脚本里读到的活动接口族
 

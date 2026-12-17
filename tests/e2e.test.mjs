@@ -106,7 +106,7 @@ test("流式对话：正文与思考分流，最后一帧带 finish_reason", asy
   const content = frames.map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
   const reasoning = frames.map((f) => f.choices?.[0]?.delta?.reasoning_content ?? "").join("")
   assert.equal(content, "你好，世界")
-  assert.equal(reasoning, "想一想")
+  assert.equal(reasoning, "", "普通模型不应把上游思考过程当正文泄漏")
   assert.ok(text.includes("data: [DONE]"))
   assert.equal(frames[frames.length - 1].choices[0].finish_reason, "stop")
 })
@@ -117,8 +117,20 @@ test("非流式对话：拼成 chat.completion", async () => {
   const data = await res.json()
   assert.equal(data.object, "chat.completion")
   assert.equal(data.choices[0].message.content, "你好，世界")
-  assert.equal(data.choices[0].message.reasoning_content, "想一想")
+  assert.equal(data.choices[0].message.reasoning_content, undefined)
   assert.equal(data.choices[0].finish_reason, "stop")
+})
+
+test("思考模型才回传 reasoning_content", async () => {
+  const { plugin } = await pluginWith()
+  const res = await callChat(plugin, record("u-chat-think"), { model: "ima/deepseek-v4.1-flash-think", session: "s-think" })
+  const text = await res.text()
+  const frames = text
+    .split("\n\n")
+    .filter((s) => s.startsWith("data: ") && !s.includes("[DONE]"))
+    .map((s) => JSON.parse(s.slice(6)))
+  const reasoning = frames.map((f) => f.choices?.[0]?.delta?.reasoning_content ?? "").join("")
+  assert.equal(reasoning, "想一想")
 })
 
 test("不存在的模型回 404；未登录回 401 + Sign-In 头", async () => {
@@ -130,6 +142,7 @@ test("不存在的模型回 404；未登录回 401 + Sign-In 头", async () => {
   const unauth = await loader.fetch(`${mock.url}/chat/completions`, { method: "POST", body: chatBody("ima/hy3", true) })
   assert.equal(unauth.status, 401)
   assert.equal(unauth.headers.get("X-Magpie-Sign-In"), "expired")
+  assert.equal((await unauth.json()).error.code, 41)
 })
 
 test("死票：问答接口拒绝后报 401 expired，不拿死票硬撞", async () => {
@@ -150,7 +163,9 @@ test("模型目录：免费 + Copilot 一起给，Copilot 带倍率", async () =
   assert.ok(models["copilot/hy3"], "Copilot 模型在")
   assert.equal(models["copilot/hy3"].rate, 0.2)
   assert.equal(models["deepseek-v4.1-flash-think"].capabilities.reasoning, true)
-  assert.equal(models["hy3"].capabilities.toolcall, true, "同包本机文件工具需要宿主把 tools 交给 agent")
+  assert.equal(models["hy3"].capabilities.toolcall, false, "ima 上游没有原生工具协议")
+  assert.equal(models["hy3"].toolcall, false)
+  assert.equal(models["hy3"].tool_call, undefined, "动态目录不应写静态形态字段")
 })
 
 test("关掉 Copilot 选项后目录里只剩免费模型", async () => {
@@ -185,6 +200,16 @@ test("额度卡片：总额 + 每日福利 + 活动算力，全部 aside", async
   assert.match(usage.windows.find((w) => w.name === "每日福利").display, /今日已到账 \+50/)
   mock.state.grants = []
   mock.state.activityRows = []
+})
+
+test("新版宿主 cardActions：额度卡暴露可执行动作", async () => {
+  const plugin = await ImaPlugin({ magpie: { option: () => undefined, cardActions: true } })
+  const usage = await plugin.auth.usage(async () => record("u-actions"))
+  assert.deepEqual(usage.actions.map((a) => a.id), ["open-imaclient", "reimport-local"])
+  const open = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "open-imaclient" })
+  assert.match(open.url, /^https:/)
+  const reimport = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "reimport-local" })
+  assert.match(reimport.message, /本机|扫码/)
 })
 
 test("活动日历：可领与已领不重复计数", async () => {
@@ -228,6 +253,18 @@ test("签到：服务端 403 → failed，消息里给出去客户端点的办�
   const { plugin } = await pluginWith()
   const r = await plugin.auth.checkin(async () => record("u-ci3"), { id: "ima" })
   assert.equal(r.outcome, "failed")
+  assert.match(r.message, /客户端/)
+  mock.state.checkin = "ok"
+})
+
+test("签到：新版宿主支持 action_required 时，403 不再当成每日失败", async () => {
+  mock.state.checkin = "refused"
+  const plugin = await ImaPlugin({
+    magpie: { option: () => undefined, checkinActionRequired: true },
+  })
+  const r = await plugin.auth.checkin(async () => record("u-ci-action"), { id: "ima" })
+  assert.equal(r.outcome, "action_required")
+  assert.ok(r.until > Date.now())
   assert.match(r.message, /客户端/)
   mock.state.checkin = "ok"
 })

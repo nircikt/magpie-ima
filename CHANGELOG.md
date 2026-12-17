@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 1.0.17 — 2026-12-18
+
+**按最新 magpie-plugin skill 收敛 provider 边界，删除全部工具桥。**
+
+- **删除同包 tool 钩子**：移除 `src/file-tools.mjs`、`ima_file_read/write/edit/list`、`fileTools` / `fileRoots` / `maxFileChars` 选项与相关测试。ima 上游只有单问字符串，没有原生工具协议，provider 不再向 agent 暴露本机文件能力。
+- **能力位如实声明**：`config` 静态模型只写 `tool_call:false`，`provider.models` 动态模型只写 `toolcall:false`，`capabilities.toolcall:false`。不再为了宿主注入工具而伪造工具能力，也不把 `tool_calls` / `tool` 历史伪装成 ima 文本工具桥。
+- **协议解析加固**：业务码拒绝 boolean/数组等伪数字；JSON 兼容 UTF-8 BOM；SSE 支持 LF / CRLF / CR-only / EOF 尾帧；content-type 被错标成 JSON/text-plain 时按正文形状兜底。
+- **错误语义修正**：网络故障在对话入口回 `503 + X-Magpie-Sign-In: kept`，不再误落 502；402 保留终局状态，不再被伪装成 429 重试；模型目录真实声明 `toolcall:false`。
+- **签到安全**：`check_in` 返回 code 0 但无法确认到账时标记 ambiguous 并停止，不再换 body 连续重放非幂等写请求。
+- **缓存身份**：进程内账号/会话/目录/额度缓存改用 uid 或 token SHA-256 指纹，不再把 access token 原文作为 Map 键。
+- **新版宿主契约**：声明 `auth.rotating`；`usage` 成功态不再返回 `signIn:"kept"`；支持 `checkinActionRequired` 的宿主下，403 签到返回 `action_required + until`。
+- **续期可靠性**：接入宿主账号锁；旧宿主的 `auth.lock` stub 会检测并回退到进程内单飞；`auth.set` 失败时保留 `pendingSaves`，下次续期继续使用并补写已轮换凭据。
+- **本机边界**：`loader.fetch` 统一走 `new Request(input, init)`，已取消/已消费 body 返回明确状态；种子文件改原子写；扫码页校验 Host/Origin 并加 CSP/no-referrer 等响应头。
+- **思考内容**：普通模型不再回传上游 `THINKING` 为正文；只有 Think 模型才输出 `reasoning_content`，避免 reasoning 泄漏成最终答案。
+- **明文种子**：登录成功不再自动写明文种子；需要离线 `doctor` 时显式设置 `MAGPIE_IMA_SAVE_SEED=1`。
+- **发现矩阵**：新增 `docs/discovery.md`，把文本/思考/目录/额度标为 verified，把图像、音频、视频、工具和私有协议标为 candidate/unsupported，升级后按矩阵复验。
+- **卡片动作**：宿主声明 `magpie.cardActions` 时，额度卡提供“打开 ima 客户端”和“重新导入本机登录”两个可达动作；纯只读，不自动签到、不改凭据。
+- **SSE 资源边界**：单个 SSE 事件/未完成行超过 1 MiB 直接拒绝；首包 JSON 嗅探也受 8 MiB 上限保护。
+- **发布前审计修正**：SSE 首包读超时映射 504；`pendingSaves` 只在宿主仍是刷新前那张票时接管，防止覆盖重新登录；补本机跨进程 refresh 文件锁；所有 401 错误体带 `code:41`。
+- 回归：`node --test tests/*.test.mjs` 147/147，`node scripts/check.mjs` 25/25。
+
 ## 1.0.15 — 2026-12-14
 
 **精简掉 MCP / tools 子入口。** 插件只保留 provider 能力。

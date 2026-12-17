@@ -208,9 +208,10 @@ const DEAD = `<!doctype html><meta charset="utf-8"><title>ima 扫码登录</titl
 /** 用系统默认浏览器打开一个地址。 */
 export function openBrowser(url) {
   try {
+    const comspec = process.env.ComSpec || `${process.env.SystemRoot || "C:\\Windows"}\\System32\\cmd.exe`
     const cmd =
       process.platform === "win32"
-        ? ["cmd", ["/c", "start", "", url]]
+        ? [comspec, ["/c", "start", "", url]]
         : process.platform === "darwin"
           ? ["open", [url]]
           : ["xdg-open", [url]]
@@ -248,8 +249,21 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
 
   const server = createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1")
+    const host = String(req.headers.host ?? "").toLowerCase()
     const s = sessions.get(u.searchParams.get("sid") || "")
     res.setHeader("cache-control", "no-store")
+    res.setHeader("referrer-policy", "no-referrer")
+    res.setHeader("x-content-type-options", "nosniff")
+    res.setHeader("x-frame-options", "DENY")
+    res.setHeader(
+      "content-security-policy",
+      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+    )
+    // 只接受本机回环 Host，阻断 DNS rebinding 把本地登录页映射到外部域名。
+    if (!/^127\.0\.0\.1(?::\d+)?$/.test(host)) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" })
+      return res.end("forbidden")
+    }
     const json = (obj) => {
       res.writeHead(200, { "content-type": "application/json; charset=utf-8" })
       res.end(JSON.stringify(obj))
@@ -272,6 +286,11 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
     }
     if (u.pathname === "/q/refresh" && req.method === "POST") {
       if (!s) return json({ ok: false, error: "会话已失效" })
+      const origin = String(req.headers.origin ?? "")
+      if (origin && origin !== `http://${host}`) {
+        res.writeHead(403, { "content-type": "text/plain; charset=utf-8" })
+        return res.end("forbidden")
+      }
       try {
         ready = fetchQr(s)
         await ready
