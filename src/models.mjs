@@ -37,11 +37,11 @@ export function isFree(copy) {
   return r !== null && r === 0
 }
 
-function entry(id, name, thinking, { free, rate }, { staticConfig = false } = {}) {
+function entry(id, name, thinking, { free, rate }, { staticConfig = false, wireId = id } = {}) {
   return {
     id,
     name,
-    api: { id, url: BASE, npm: SDK },
+    api: { id: wireId, url: BASE, npm: SDK },
     status: "active",
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     // ima 的目录不下发上下文窗口。填 0 让宿主用它自己的模型库，
@@ -81,6 +81,7 @@ const rowsOf = (rows) => (Array.isArray(rows) ? rows : [])
 export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = true } = {}) {
   const models = {}
   const index = new Map()
+  const byWire = new Map()
   const used = new Set()
   // 两套目录里会重复出现同一个账号自定义模型：先到先得（免费目录先跑），只列一次
   const taken = new Set()
@@ -94,6 +95,8 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
       if (!Number.isInteger(type) || !modelId || !rawName) continue
       const key = rowKey(row)
       if (seen.has(key) || taken.has(key)) continue
+      const status = String(row?.service_status ?? row?.status ?? "").toLowerCase()
+      if (row?.disabled === true || row?.enabled === false || ["disabled", "offline", "unavailable", "removed"].includes(status)) continue
       seen.add(key)
       taken.add(key)
 
@@ -111,8 +114,9 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
         while (used.has(id)) id = `${base}-${type}-${++n}`
       }
       used.add(id)
-      models[id] = entry(id, shown, thinking, { free, rate })
+      models[id] = entry(id, shown, thinking, { free, rate }, { wireId: modelId })
       index.set(id, { id, name: shown, type, modelId, robot, thinking, free, rate })
+      byWire.set(modelId, { id, name: shown, type, modelId, robot, thinking, free, rate })
 
       // 免费模型用 sub_model_infos 带一个深度思考变体，独立成模型用户才能选。
       for (const sub of Object.values(row?.sub_model_infos ?? {})) {
@@ -132,8 +136,9 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
         }
         used.add(subId)
         const subName = `${shown} Think`
-        models[subId] = entry(subId, subName, true, { free, rate })
+        models[subId] = entry(subId, subName, true, { free, rate }, { wireId: subModelId })
         index.set(subId, { id: subId, name: subName, type: subType, modelId: subModelId, robot, thinking: true, free, rate })
+        byWire.set(subModelId, { id: subId, name: subName, type: subType, modelId: subModelId, robot, thinking: true, free, rate })
       }
     }
   }
@@ -141,18 +146,20 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
   take(rowsOf(kbRows), { robot: ROBOT.KB, prefix: "" })
   if (includeCopilot) take(rowsOf(copilotRows), { robot: ROBOT.COPILOT, prefix: COPILOT_PREFIX })
 
-  return { models, index }
+  return { models, index, byWire }
 }
 
 /** 未登录 / 拉取失败时的兜底目录（免费那一套）。 */
 export function staticModels({ staticConfig = false } = {}) {
   const models = {}
   const index = new Map()
+  const byWire = new Map()
   for (const [id, name, type, modelId, thinking] of STATIC_MODELS) {
-    models[id] = entry(id, name, thinking, { free: true, rate: null }, { staticConfig })
+    models[id] = entry(id, name, thinking, { free: true, rate: null }, { staticConfig, wireId: modelId })
     index.set(id, { id, name, type, modelId, robot: ROBOT.KB, thinking, free: true, rate: null })
+    byWire.set(modelId, { id, name, type, modelId, robot: ROBOT.KB, thinking, free: true, rate: null })
   }
-  return { models, index }
+  return { models, index, byWire }
 }
 
 export const _models = { entry, rowKey }

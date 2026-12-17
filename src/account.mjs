@@ -84,6 +84,15 @@ export function accountFromPaste(text) {
 /** 任意来源 → 内部账号形状。缺 access 就返回 null。 */
 export function normalize(raw) {
   if (!raw || typeof raw !== "object") return null
+  // 兼容宿主账号记录：access 本身是一段 JSON（本插件写入的形状）。
+  if (typeof raw.access === "string" && raw.access.trim().startsWith("{")) {
+    try {
+      const nested = JSON.parse(raw.access)
+      if (nested && typeof nested === "object") {
+        raw = { ...nested, ...raw, access: nested.access ?? nested.token ?? "" }
+      }
+    } catch {}
+  }
   const access = String(raw.access ?? raw.token ?? "").trim()
   if (!access) return null
 

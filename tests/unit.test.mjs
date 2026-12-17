@@ -58,7 +58,7 @@ test("账号记录存取往返不丢字段", () => {
   const a = accountFromCookie(COOKIE, { accountId: "u1", nickname: "小明" })
   const rec = recordOf(a)
   assert.equal(rec.type, "oauth")
-  const back = accountOf(rec)
+  const back = accountFromPaste(JSON.stringify(rec))
   assert.equal(back.access, a.access)
   assert.equal(back.cookie, a.cookie)
   assert.equal(back.uid, a.uid)
@@ -69,6 +69,20 @@ test("老插件的裸 token 记录也能读", () => {
   const back = accountOf({ type: "oauth", access: "tok-legacy", refresh: "ref-legacy", expires: Date.now() + 3600_000, uid: "u2" })
   assert.equal(back.access, "tok-legacy")
   assert.equal(back.uid, "u2")
+})
+
+test("宿主记录里的 access 是嵌套 JSON 时仍能导入", () => {
+  const rec = {
+    type: "oauth",
+    access: JSON.stringify({ access: "tok-nested", refresh: "ref-nested", uid: "u-nested", expires: Date.now() + 3600_000 }),
+    refresh: "ref-nested",
+    expires: Date.now() + 3600_000,
+    accountId: "u-nested",
+  }
+  const back = accountOf(rec)
+  assert.equal(back.access, "tok-nested")
+  assert.equal(back.refresh, "ref-nested")
+  assert.equal(back.uid, "u-nested")
 })
 
 test("续期改写 cookie 里的两个 token 字段", () => {
@@ -145,7 +159,7 @@ test("slug 生成合法模型 id", () => {
 })
 
 test("目录：免费 + Copilot 两套，Copilot 带前缀与倍率", () => {
-  const { models, index } = buildCatalog(FREE_ROWS, COPILOT_ROWS)
+  const { models, index, byWire } = buildCatalog(FREE_ROWS, COPILOT_ROWS)
   assert.ok(models["deepseek-v4.1-flash"], "免费模型用裸 id")
   assert.ok(models["deepseek-v4.1-flash-think"], "sub_model_infos 里的思考变体要独立成模型")
   assert.equal(models["deepseek-v4.1-flash"].free, true)
@@ -159,6 +173,18 @@ test("目录：免费 + Copilot 两套，Copilot 带前缀与倍率", () => {
   assert.equal(index.get("copilot/hy3").robot, 15)
   assert.equal(index.get("hy3").robot, 10_000)
   assert.equal(index.get("copilot/kimi-k3").rate, 4.5)
+  assert.equal(models["hy3"].api.id, "official_0", "api.id 必须是上游 wire id")
+  assert.equal(byWire.get("official_3").id, "deepseek-v4.1-flash")
+})
+
+test("目录过滤明确 disabled/offline 的模型", () => {
+  const rows = [
+    { model_type: 0, model_id: "official_0", model_name: "Hy3" },
+    { model_type: 1, model_id: "official_1", model_name: "Offline", status: "offline" },
+    { model_type: 2, model_id: "official_2", model_name: "Disabled", disabled: true },
+  ]
+  const { models } = buildCatalog(rows, [])
+  assert.deepEqual(Object.keys(models), ["hy3"])
 })
 
 test("两套目录里同一个自定义模型只出现一次", () => {

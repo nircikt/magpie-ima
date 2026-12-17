@@ -8,6 +8,7 @@ import { claimDaily } from "../src/activity.mjs"
 import { aggregateOpenAI, eventError, readImaStream, transcript } from "../src/chat.mjs"
 import { ImaError, _http, postSSE } from "../src/http.mjs"
 import { withRefreshLock } from "../src/file-lock.mjs"
+import { journalDelete, journalPut, journalRead } from "../src/refresh-journal.mjs"
 
 const account = {
   access: "tok-protocol",
@@ -102,6 +103,28 @@ test("跨进程续期文件锁把并发临界区串行化", async () => {
   assert.equal(maxActive, 1)
   if (previous === undefined) delete process.env.MAGPIE_IMA_LOCK_FILE
   else process.env.MAGPIE_IMA_LOCK_FILE = previous
+})
+
+test("refresh journal 可持久化并删除已轮换凭据", () => {
+  const oldJournal = process.env.MAGPIE_IMA_JOURNAL
+  const oldFile = process.env.MAGPIE_IMA_JOURNAL_FILE
+  process.env.MAGPIE_IMA_JOURNAL = "1"
+  process.env.MAGPIE_IMA_JOURNAL_FILE = join(tmpdir(), `ima-journal-${process.pid}.json`)
+  try {
+    const origin = { access: "old-access", refresh: "old-refresh" }
+    const next = { access: "new-access", refresh: "new-refresh", expires: Date.now() + 1000 }
+    assert.equal(journalPut("uid:journal", origin, next), true)
+    const entries = journalRead()
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].next.refresh, "new-refresh")
+    assert.equal(journalDelete("uid:journal"), true)
+    assert.equal(journalRead().length, 0)
+  } finally {
+    if (oldJournal === undefined) delete process.env.MAGPIE_IMA_JOURNAL
+    else process.env.MAGPIE_IMA_JOURNAL = oldJournal
+    if (oldFile === undefined) delete process.env.MAGPIE_IMA_JOURNAL_FILE
+    else process.env.MAGPIE_IMA_JOURNAL_FILE = oldFile
+  }
 })
 
 test("历史单条最多 2000 字，当前问题不进入旧历史", () => {

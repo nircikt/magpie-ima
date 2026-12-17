@@ -59,10 +59,10 @@ const HISTORY_TTL_MS = 15_000
 const HISTORY_FAIL_TTL_MS = 5_000
 
 /** 余额。数字在信封顶层，不在 data 里。带 60s 缓存 + inflight，工具与额度卡片共用。 */
-export async function readBalance(account, { fetchImpl, now = Date.now(), signal } = {}) {
+export async function readBalance(account, { fetchImpl, now = Date.now(), signal, force = false } = {}) {
   const key = keyOf(account)
   const hit = balanceCache.get(key)
-  if (hit && now - hit.at < (hit.failed ? BALANCE_FAIL_TTL_MS : BALANCE_TTL_MS)) {
+  if (!force && hit && now - hit.at < (hit.failed ? BALANCE_FAIL_TTL_MS : BALANCE_TTL_MS)) {
     if (hit.failed) throw hit.error
     return hit.value
   }
@@ -70,7 +70,8 @@ export async function readBalance(account, { fetchImpl, now = Date.now(), signal
   if (flying) return flying
   const job = (async () => {
     try {
-      const value = await readBalanceUncached(account, { fetchImpl, signal })
+      // 共享 inflight 不继承首个调用方的取消，避免一个面板取消毒化其它读取。
+      const value = await readBalanceUncached(account, { fetchImpl })
       balanceCache.set(key, { at: Date.now(), failed: false, value })
       cap(balanceCache)
       return value
@@ -165,18 +166,18 @@ export function normalizeDayRow(row) {
 }
 
 /** 活动日历。失败不抛给调用方 —— 它只是证据之一。 */
-export async function readActivity(account, { now = Date.now(), fetchImpl, signal } = {}) {
+export async function readActivity(account, { now = Date.now(), fetchImpl, signal, force = false } = {}) {
   const key = keyOf(account)
   const hit = cache.get(key)
   const ttl = hit?.value?.ok === false ? ACTIVITY_FAIL_TTL_MS : ACTIVITY_TTL_MS
-  if (hit && now - hit.at < ttl) return hit.value
+  if (!force && hit && now - hit.at < ttl) return hit.value
   const flying = activityInflight.get(key)
   if (flying) return flying
 
   const job = (async () => {
     let value
     try {
-      const env = await postJson(EP.activityInfo, {}, account, { timeout: 15_000, fetchImpl, signal })
+      const env = await postJson(EP.activityInfo, {}, account, { timeout: 15_000, fetchImpl })
       const known = [
         env?.infos, env?.activities, env?.days, env?.list,
         env?.data?.infos, env?.data?.activities, env?.data?.days, env?.data?.list,
@@ -222,10 +223,10 @@ export function clearActivityCache() {
 }
 
 /** 收入流水（tab=2）。第一页按时间倒序，够覆盖当天。带 15s 缓存 + inflight。 */
-export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAGE_SIZE, timeout = 15_000, fetchImpl, now = Date.now(), signal } = {}) {
+export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAGE_SIZE, timeout = 15_000, fetchImpl, now = Date.now(), signal, force = false } = {}) {
   const key = `${keyOf(account)}|${tab}`
   const hit = historyCache.get(key)
-  if (hit && now - hit.at < (hit.failed ? HISTORY_FAIL_TTL_MS : HISTORY_TTL_MS)) {
+  if (!force && hit && now - hit.at < (hit.failed ? HISTORY_FAIL_TTL_MS : HISTORY_TTL_MS)) {
     if (hit.failed) throw hit.error
     return hit.value
   }
@@ -233,7 +234,7 @@ export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAG
   if (flying) return flying
   const job = (async () => {
     try {
-      const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout, fetchImpl, signal })
+      const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout, fetchImpl })
       const rows = [env?.records, env?.data?.records, env?.list, env?.data?.list].find(Array.isArray)
       if (!rows) throw new ImaError("ima 的流水响应没有 records 数组", { kind: "shape" })
       const value = rows

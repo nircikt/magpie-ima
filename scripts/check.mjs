@@ -153,6 +153,14 @@ const sections = ["登录", "模型", "额度", "活动", "签到", "安装"]
 const missing = sections.filter((s) => !readme.includes(s))
 if (missing.length) fail("README 覆盖", `缺「${missing.join(" / ")}」`)
 else ok("README 覆盖", sections.join(" / "))
+if (existsSync(join(ROOT, "docs", "discovery.md"))) {
+  const discovery = read("docs/discovery.md")
+  const words = ["verified", "candidate", "unsupported"]
+  if (words.every((w) => discovery.includes(w))) ok("发现矩阵", "docs/discovery.md 状态分层完整")
+  else fail("发现矩阵", `缺状态词：${words.filter((w) => !discovery.includes(w)).join(", ")}`)
+} else {
+  fail("发现矩阵", "缺 docs/discovery.md")
+}
 
 // ⑦ provider-only：不挂同包 tool 钩子，也没有独立 ./tools 入口或 tools.mjs
 const pkg = JSON.parse(read("package.json"))

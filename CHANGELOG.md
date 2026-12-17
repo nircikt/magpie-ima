@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 1.0.18 — 2026-12-18
+
+**持久化 refresh journal、usage 取消隔离、模型元数据与发现自动化。**
+
+- **持久化 refresh journal**：轮换成功后先把待写账号写入 journal，再写宿主；Windows 用 DPAPI 加密，其它平台用 0600 原子文件。宿主写入成功才删除，崩溃后可恢复补写。
+- **usage 取消与 inflight**：`auth.usage` 接收 `signal` / `printOnly` / `asked`；`asked` 强制绕过额度缓存；取消只终止调用方等待，不毒化共享 inflight。余额、活动、流水共享请求不再继承首个调用方 signal。
+- **模型元数据**：`api.id` 改为上游 wire id，并建立 wire-id 反查；过滤明确 `disabled` / `offline` / `unavailable` / `removed` 的目录行。
+- **导入兼容**：宿主记录里 `access` 本身是嵌套 JSON 时也能正确导入，兼容旧 seed / 粘贴 JSON。
+- **扫码页负向测试**：新增非回环 Host、跨源 Origin、CSP/no-referrer 回归。
+- **发现矩阵自动化**：新增 `scripts/discover.mjs`、`npm run discover` 和矩阵检查；可从目录 JSON 生成模型/wire-id/能力表。
+- **发布通道**：tag 工作流在缺少 `NPM_TOKEN` 时可跳过 npm publish，仍继续创建 GitHub Release；Trusted Publishing 可用仓库变量 `NPM_TRUSTED_PUBLISHING=true` 显式开启。
+- 回归：`node --test tests/*.test.mjs` 155/155，`node scripts/check.mjs` 26/26。
+
 ## 1.0.17 — 2026-12-18
 
 **按最新 magpie-plugin skill 收敛 provider 边界，删除全部工具桥。**

@@ -27,6 +27,28 @@ const fmt = (n) => {
   return Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, "")
 }
 
+const cancelledError = () =>
+  Object.assign(new Error("ima 额度读取已取消"), { name: "AbortError", cancelled: true })
+
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(cancelledError())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(cancelledError())
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener?.("abort", onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener?.("abort", onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
 function aside(name, display, unit = "算力", extra = {}) {
   // 厂商没报 used 就省略（宿主转 null、路由不读）；填 0 会被当「已用尽」。
   // aside:true 只作信息展示，不参与路由打分。
@@ -36,15 +58,16 @@ function aside(name, display, unit = "算力", extra = {}) {
 /**
  * @returns usage 形状：{ plan, user, balance, windows, signIn? } 或 { error }
  */
-export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher } = {}) {
+export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher, signal, force = false } = {}) {
   const doFetch = fetchImpl ?? fetcher
+  if (signal?.aborted) throw cancelledError()
   const key = accountCacheKey(account)
   const day = beijingDay(now)
   const hit = cache.get(key)
-  if (hit && hit.day === day && now - hit.at < (hit.failed ? USAGE_FAIL_TTL_MS : USAGE_TTL_MS)) return hit.value
+  if (!force && hit && hit.day === day && now - hit.at < (hit.failed ? USAGE_FAIL_TTL_MS : USAGE_TTL_MS)) return hit.value
 
   const flying = inflight.get(key)
-  if (flying) return flying
+  if (flying) return raceWithSignal(flying, signal)
 
   const job = (async () => {
     let value
@@ -52,9 +75,9 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher 
   try {
     // 三个请求互不依赖，并发发出：串行是 3 次往返，并发是 1 次。
     const [balance, activity, history] = await Promise.all([
-      readBalance(account, { fetchImpl: doFetch }),
-      readActivity(account, { now, fetchImpl: doFetch }).catch(() => null),
-      readHistory(account, { fetchImpl: doFetch }).then(
+      readBalance(account, { fetchImpl: doFetch, force }),
+      readActivity(account, { now, fetchImpl: doFetch, force }).catch(() => null),
+      readHistory(account, { fetchImpl: doFetch, force }).then(
         (rows) => ({ ok: true, rows }),
         (error) => ({ ok: false, error }),
       ),
@@ -127,7 +150,7 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher 
 
   inflight.set(key, job)
   try {
-    return await job
+    return await raceWithSignal(job, signal)
   } finally {
     if (inflight.get(key) === job) inflight.delete(key)
   }

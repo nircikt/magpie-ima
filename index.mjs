@@ -63,6 +63,7 @@ import { importLocalLogin } from "./src/login-local.mjs"
 import { startQrLogin } from "./src/login-qr.mjs"
 import { accountIdentity, tokenDigest } from "./src/identity.mjs"
 import { withRefreshLock } from "./src/file-lock.mjs"
+import { journalDelete, journalPut, journalRead } from "./src/refresh-journal.mjs"
 
 const AUTH_SKEW_MS = 10 * 60_000
 const CLAIM_COOLDOWN_MS = 30 * 60_000
@@ -82,6 +83,9 @@ const state = (globalThis[STATE_KEY] ??= {
   pendingSaves: new Map(), // accountKey → { next, oldAccess, oldRefresh }
 })
 const { sessions, refreshing, catalogs, inflight, initiating, claiming, pendingSaves } = state
+for (const entry of journalRead()) {
+  if (entry?.key && entry?.next?.access) pendingSaves.set(String(entry.key), entry)
+}
 
 // uid 为空是合法账号（只粘贴 IMA-TOKEN / cookie 里没有 IMA-UID）。此时用
 // token 指纹而不是原文，既避免串号，也不把凭据写进进程内 Map 键。
@@ -131,12 +135,13 @@ const publicModels = (catalog) => catalog?.models ?? staticModels().models
 function modelOf(account, id) {
   const clean = String(id ?? "").replace(new RegExp(`^${PROVIDER}/`), "")
   const catalog = catalogs.get(accountKeyOf(account))
-  const hit = catalog?.index?.get(clean) || staticModels().index.get(clean)
+  const fallback = staticModels()
+  const hit = catalog?.index?.get(clean) || catalog?.byWire?.get(clean) || fallback.index.get(clean) || fallback.byWire.get(clean)
   if (hit) return hit
   // 老会话里选过的模型 id：目录改名后映射到现名，不 404
   const alias = LEGACY_ALIASES[clean]
   if (typeof alias === "string") {
-    return catalog?.index?.get(alias) || staticModels().index.get(alias) || null
+    return catalog?.index?.get(alias) || catalog?.byWire?.get(alias) || fallback.index.get(alias) || fallback.byWire.get(alias) || null
   }
   if (Array.isArray(alias)) {
     const [type, modelId, thinking] = alias
@@ -181,6 +186,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     try {
       await client?.auth?.set?.({ path: { id: PROVIDER }, body: recordOf(account) })
       pendingSaves.delete(key)
+      journalDelete(key)
       return true
     } catch (e) {
       // 轮换后的 refresh_token 不能因为一次 auth.set 失败就丢；先留在内存，
@@ -191,6 +197,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         oldRefresh: String(origin?.refresh ?? ""),
         at: Date.now(),
       })
+      journalPut(key, origin, account)
       log(`保存登录态失败：${e?.message ?? e}`, "warn")
       return false
     }
@@ -205,10 +212,12 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       String(account?.refresh ?? "") === entry.oldRefresh
     if (!sameCredential) {
       pendingSaves.delete(key)
+      journalDelete(key)
       return null
     }
     if (entry.next.access === account?.access) {
       pendingSaves.delete(key)
+      journalDelete(key)
       return null
     }
     return entry
@@ -253,7 +262,11 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         .then(async (next) => {
           // 先落库再让后续请求读到新记录；否则刷新完成后、写回前的窗口里
           // 第二个请求会拿已作废的 refresh_token 再续一次。
-          if (save) await persist(next, account)
+          if (save) {
+            // durable-before-ack：先写加密 journal，再写宿主；宿主成功才删 journal。
+            journalPut(accountKeyOf(account), account, next)
+            await persist(next, account)
+          }
           // token 轮换不影响余额/日历数值：只失效本账号，别清掉其它账号的缓存。
           invalidateUsageCache(account)
           invalidateUsageCache(next)
@@ -801,7 +814,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         }
       },
 
-      async usage(getAuth) {
+      async usage(getAuth, _provider, opts = {}) {
         let account
         try {
           account = accountOf(await getAuth())
@@ -811,7 +824,11 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         if (!account?.access) return { error: "ima 未登录", windows: [], signIn: "expired" }
         try {
           const fresh = await ensureFresh(account)
-          const usage = await readUsage(fresh, { fetchImpl })
+          const usage = await readUsage(fresh, {
+            fetchImpl,
+            signal: opts?.signal,
+            force: opts?.asked === true || opts?.printOnly === true,
+          })
           if (magpie?.cardActions === true) {
             return {
               ...usage,

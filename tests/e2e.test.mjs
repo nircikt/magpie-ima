@@ -133,6 +133,13 @@ test("思考模型才回传 reasoning_content", async () => {
   assert.equal(reasoning, "想一想")
 })
 
+test("调用方用 wire id（api.id）也能解析回模型", async () => {
+  const { plugin } = await pluginWith()
+  const res = await callChat(plugin, record("u-chat-wire"), { model: "ima/official_0", stream: false, session: "s-wire" })
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).choices[0].message.content, "你好，世界")
+})
+
 test("不存在的模型回 404；未登录回 401 + Sign-In 头", async () => {
   const { plugin } = await pluginWith()
   const notFound = await callChat(plugin, record("u-chat3"), { model: "ima/nope" })
@@ -210,6 +217,22 @@ test("新版宿主 cardActions：额度卡暴露可执行动作", async () => {
   assert.match(open.url, /^https:/)
   const reimport = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "reimport-local" })
   assert.match(reimport.message, /本机|扫码/)
+})
+
+test("usage 支持取消与 asked 强制刷新", async () => {
+  const { plugin } = await pluginWith()
+  const ac = new AbortController()
+  ac.abort()
+  const cancelled = await plugin.auth.usage(async () => record("u-usage-cancel"), undefined, { signal: ac.signal })
+  assert.match(cancelled.error, /取消/)
+  assert.deepEqual(cancelled.windows, [])
+
+  const uid = "u-usage-force"
+  const count = () => mock.state.calls.filter((c) => c.path.endsWith("/get_balance") && c.cookie.includes(uid)).length
+  await plugin.auth.usage(async () => record(uid))
+  const before = count()
+  await plugin.auth.usage(async () => record(uid), undefined, { asked: true })
+  assert.ok(count() > before, "asked 应绕过余额缓存")
 })
 
 test("活动日历：可领与已领不重复计数", async () => {
