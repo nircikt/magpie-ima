@@ -200,7 +200,14 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   }
 
   const numOption = (key, fallback) => {
-    const n = Number(option(key, fallback))
+    const raw = option(key, fallback)
+    // 0.1.6649 provider options are switches: magpie.option returns true/false,
+    // not the numeric editor default. true means "use the declared default";
+    // false means "disable/0". Accept real numeric values when a host injects them.
+    if (raw === true) return fallback
+    if (raw === false) return 0
+    if (typeof raw === "string" && raw.trim() === "") return fallback
+    const n = Number(raw)
     return Number.isFinite(n) && n >= 0 ? n : fallback
   }
 
@@ -526,7 +533,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
 
     try {
       const toolSignal = signal
-      const idleMs = numOption("bodyIdleMs", 45_000) || 45_000
+      const idleMs = numOption("bodyIdleMs", 45_000)
       const res = await sendTurn(account, { model, question: text, conv, instructions, carried, contexts, signal: toolSignal })
       const modelId = String(chat.model).replace(new RegExp(`^${PROVIDER}/`), "")
       // OpenAI 默认非流式：只有显式 stream:true 才走 SSE，省略字段必须回 JSON。
@@ -771,7 +778,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         {
           key: "carryTurns",
           label: "每轮捎带的历史条数",
-          description: "（默认 8）ima 单问会话服务端不记历史，每轮都把最近几条 user/assistant 消息带进问题里；调大更记得住上文，但请求更长。",
+          description: "（默认 8；宿主开关：开=默认，关=不捎带）ima 单问会话服务端不记历史，每轮都把最近几条 user/assistant 消息带进问题里。",
           default: 8,
         },
         {
@@ -783,25 +790,25 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         {
           key: "bodyIdleMs",
           label: "回答空闲超时（毫秒）",
-          description: "（默认 45000）流式回答里多久没有新内容就判定中断。只有真实内容算续期，心跳不算。",
+          description: "（默认 45000；宿主开关：开=默认，关=禁用看门狗）流式回答里多久没有新内容就判定中断。只有真实内容算续期，心跳不算。",
           default: 45000,
         },
         {
           key: "minSendIntervalMs",
           label: "同账号最小发问间隔（毫秒）",
-          description: "（默认 1500）免费模型上游安全并发=1，串行连问也会撞 code3；用间隔闸吸收。设 0 关闭。",
+          description: "（默认 1500；宿主开关：开=默认，关=0）免费模型上游安全并发=1，串行连问也会撞 code3；用间隔闸吸收。",
           default: 1500,
         },
         {
           key: "busyRetries",
           label: "限流内部重试次数",
-          description: "（默认 2）遇 code3/429 瞬态限流先内部等待重试，仍忙才报 429。设 0 关闭内部重试。",
+          description: "（默认 2；宿主开关：开=默认，关=0）遇 code3/429 瞬态限流先内部等待重试，仍忙才报 429。",
           default: 2,
         },
         {
           key: "busyRetryWaitMs",
           label: "限流内部重试等待（毫秒）",
-          description: "（默认 4000）上游 code3 约 5-10s 自愈；内部重试前的等待。",
+          description: "（默认 4000；宿主开关：开=默认，关=0）上游 code3 约 5-10s 自愈；内部重试前的等待。",
           default: 4000,
         },
       ],

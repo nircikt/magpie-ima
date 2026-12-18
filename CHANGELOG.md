@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 1.0.22 — 2026-12-18
+
+- **修复宿主开关被当成数值（1.0.21 装机后免费模型首字即断）**：magpie 0.1.6649 的 provider options 是 `true/false` 开关，`magpie.option("ima","bodyIdleMs")` 返回 `true` 时旧 `numOption` 算成 `Number(true)=1`，看门狗 1ms 就报「ima 回答中断：0s 没有新内容」。现在 `true` 回声明默认值、`false` 回 0/禁用、空串回默认；`bodyIdleMs` 不再用 `||45000` 吞掉显式 0。新增宿主开关回归，全量 179/179，check 27/27。
+- 1.0.21 的奖励位发现、官方领取页动作、P0/P1/P2 修复与 Node22 CI 修复保持不变；装机后免费 `ima/hy4` 网关 SSE 恢复 `ok` + `[DONE]`。
+
 ## 1.0.21 — 2026-12-18
 
 - **P0 免费限流不再整账号 rest 30min**：code3/HTTP429 改纯 rate 文案（不含 credit/broke），`maxConcurrency` 2→1（package 与 auth 同步），新增同账号最小发问间隔 `minSendIntervalMs`（默认 1500）与有界内部重试 `busyRetries`/`busyRetryWaitMs`（默认 2 次/4000ms）。仍忙才 surfaced 429 + Retry-After。

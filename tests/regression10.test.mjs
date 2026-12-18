@@ -238,6 +238,35 @@ test("headersFor: explicit accept overrides SSE default and account clientType i
   assert.equal(h["x-ima-client-type"], "256021")
 })
 
+test("options: host switch true uses the numeric default, not Number(true)=1", async () => {
+  const delayed = new Response(
+    new ReadableStream({
+      start(controller) {
+        const enc = new TextEncoder()
+        controller.enqueue(enc.encode("event: QA_START\ndata: {}\n\n"))
+        setTimeout(() => {
+          controller.enqueue(enc.encode("event: MESSAGE\ndata: {\"Text\":\"ok\"}\n\n"))
+          controller.enqueue(enc.encode("event: COMPLETED\ndata: {\"Code\":0}\n\n"))
+          controller.close()
+        }, 60)
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  )
+  const stub = makeStub({ qaResponses: [delayed] })
+  const plugin = await pluginWith(stub.fetchStub, { bodyIdleMs: true, minSendIntervalMs: 0, busyRetries: 0 })
+  const keepAlive = setInterval(() => {}, 20)
+  try {
+    const res = await chat(plugin, "option-true-uid")
+    assert.equal(res.status, 200)
+    const text = await res.text()
+    assert.match(text, /"content":"ok"/)
+    assert.doesNotMatch(text, /回答中断/)
+  } finally {
+    clearInterval(keepAlive)
+  }
+})
+
 // ── watchdog / 600001 split ──────────────────────────────────────────────────
 
 const hangStream = (chunks) => {
