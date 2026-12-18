@@ -34,6 +34,11 @@ export const EP = {
   checkIn: BASE + "/daily_login_activity/check_in",
   login: BASE + "/auth_login/login",
   refresh: HOST + "/auth_login/refresh",
+  // 只读奖励位发现（实测存在）：activity_tab / 免登录前缀两套。
+  rewardSlots: BASE + "/activity_tab/query_res_slots",
+  rewardSlotsNl: BASE + "/activity_tab_nl/query_res_slots",
+  // 会话详情（路由存在，参数校验明确）；只读，用于补历史形状验证。
+  getSession: BASE + "/session_logic/get_session",
 }
 
 /**
@@ -64,6 +69,11 @@ export const BUSY_CODE = 3
 export const NOT_ALLOWED_CODE = 1411
 /** 实测：算力余额为 0 / Copilot 权益未开通时，robot_type=15 的 init_session/qa 回 200 + 300104。 */
 export const COPILOT_DENIED_CODE = 300104
+/** 终局文案：非流式 402 与流式错误帧共用，避免宿主把 300104 当可重试故障。 */
+export const COPILOT_ZERO_MSG =
+  "ima: Copilot 通道被拒绝（code 300104）：当前账号算力余额不足或 Copilot 权益未开通。请先在 ima 客户端领取每日福利/充值后重试；免费知识库模型仍可用。"
+export const COPILOT_DENIED_HINT =
+  "（Copilot 算力余额不足/额度不足或权益未开通；无需重试；免费知识库模型仍可用）"
 
 /** 服务端实测：GetHistoryReq.PageSize 上限 20，超过直接报错（code 51）。 */
 export const HISTORY_MAX_PAGE_SIZE = 20
@@ -85,6 +95,16 @@ export const ACTIVITY_TTL_MS = 5 * 60 * 1000
 export const ACTIVITY_FAIL_TTL_MS = 30 * 1000
 export const REFRESH_LEAD_MS = 10 * 60 * 1000
 export const TOKEN_TTL_SECONDS = 7200
+
+/** 免费模型上游安全并发=1（实测 2 并发即 code3）。宿主并发上限降到 1。 */
+export const MAX_CONCURRENCY = 1
+/** 同账号+robot 最小发问间隔：吸收串行连问触发的 code3。 */
+export const MIN_SEND_INTERVAL_MS = 1500
+/** code3 瞬态限流内部有界重试：等待后再试，最多 2 次，仍忙才 surfaced。 */
+export const BUSY_RETRY_MAX = 2
+export const BUSY_RETRY_WAIT_MS = 4000
+/** 历史捎带总字符预算（按轮整条丢最早，最新保底），替代纯条数截断。 */
+export const CARRY_CHAR_BUDGET = 6000
 
 /** 机器人：10000 = 知识库问答（免费），15 = Copilot（算力）。 */
 export const ROBOT = { KB: 10000, COPILOT: 15 }
@@ -122,12 +142,13 @@ export const LEGACY_ALIASES = {
  * 这些是免费知识库那一套；Copilot 目录按账号不同，登录后整份替换。
  */
 export const STATIC_MODELS = [
+  // 与 live 免费目录对齐（2026-12-18 实测）；legacy hy3/hy4-preview 走 LEGACY_ALIASES。
+  ["hy4-flash", "Hy4 flash", 1003, "official_1003", false],
+  ["hy4-flash-think", "Hy4 flash Think", 1004, "official_1004", true],
+  ["hy4", "Hy4", 1001, "official_1001", false],
+  ["hy4-think", "Hy4 Think", 1002, "official_1002", true],
   ["deepseek-v4.1-flash", "DeepSeek-V4.1-Flash", 3, "official_3", false],
   ["deepseek-v4.1-flash-think", "DeepSeek-V4.1-Flash Think", 1, "official_1", true],
-  ["hy3", "Hy3", 0, "official_0", false],
-  ["hy3-think", "Hy3 Think", 2, "official_2", true],
-  ["hy4-preview", "Hy4 preview", 1001, "official_1001", false],
-  ["hy4-preview-think", "Hy4 preview Think", 1002, "official_1002", true],
   ["glm-5.3-flash", "GLM-5.3-Flash", 3000, "official_3000", false],
   ["glm-5.3-flash-think", "GLM-5.3-Flash Think", 3001, "official_3001", true],
 ]

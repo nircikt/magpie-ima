@@ -16,6 +16,8 @@ ima 没有公开 API 文档，这份文件记录的是**本仓库实现所依据
 | 收入/支出流水 | `POST /cgi-bin/token_manager/get_history` | `{tab:2, page_size:n}` |
 | 活动日历 | `POST /cgi-bin/daily_login_activity/get_activity_info` | 每天一行，带 `status` / `button` / `reward` |
 | 领取 | `POST /cgi-bin/daily_login_activity/check_in` | 官方客户端之外调用会被拒（见下） |
+| 奖励位发现 | `POST /cgi-bin/activity_tab/query_res_slots`（及 `activity_tab_nl` 回退） | 只读；`{resSlotTypes:[10,7],sceneType:6}` 返回 `slot_data`，含 `user_act_status` / `pc_jump_url` / `end_time_ms` |
+| 会话详情 | `POST /cgi-bin/session_logic/get_session` | 路由存在，`{}` 回 code 51 要求 session_id；当前未接入历史读取 |
 
 ## 请求头
 
@@ -48,9 +50,9 @@ ima 的问答端点只接受一个 `question` 字符串，没有原生 `tools` /
 |---|---|---|
 | 0 | 成功 | — |
 | 41 | 登录过期 | 续期；续不动就报 `expired` |
-| 600001 | 会话被拒（也包括「服务繁忙」） | 同上，另外检查 cookie 是不是浏览器存储重建的那份 |
+| 600001 | 会话被拒；带「繁忙/稍后/busy/rate/限流/频繁」文案时是瞬态服务繁忙 | 非繁忙形态按登录失效续期；繁忙形态按 busy 瞬态重试，不误标 expired |
 | 5 / 51 | 会话失效 | 换新 session 重试一次 |
-| 3 | 短时间连问太多 | 429，错误体同时命中宿主 creditWords+brokeWords（failCredit 立即透传，不指数重试） |
+| 3 | 短时间连问太多（实测 5–10s 自愈） | 插件内部 pacing + 有界重试；仍忙才 429 纯 rate 文案（不含 credit/broke，避免整账号 rest 30min） |
 | 1411 | 该账号不能用这个模型 | 404 |
 | 300104 | Copilot 通道拒绝（实测算力余额 0 / 权益未开通） | 402 + kept，无 Retry-After；提示领取每日福利/充值，免费模型仍可用 |
 | HTTP 403 | 客户端身份被拒（路由存在） | 不重试，如实说明 |
@@ -92,8 +94,8 @@ curl -sS -X POST https://ima.qq.com/cgi-bin/daily_login_activity/sign -d '{}'
 
 1. 流水里今天已有福利 → `done`，金额取自流水（服务端的钱，不是我们领的）；
 2. 活动日历说今天可领 → 调 `check_in`；成功 `claimed`；
-3. 被 403 → 旧宿主记 `failed`；支持 `checkinActionRequired` 的新宿主记
-   `action_required` 并给次日零点 `until`，消息里写清「打开 ima 客户端点一次，插件会在流水里复核」；
+3. 被 403 → 支持 `checkinActionRequired` 的新宿主记 `action_required`；旧宿主记
+   `inactive`（不每 30s 重打非幂等写端点），都给次日零点 `until`，消息里写清「打开 ima 客户端点一次，插件会在流水里复核」；
 4. 日历说已过期/已领 → `ineligible` / `done`；
 5. 什么都读不到 → `failed`（可重试）。
 
@@ -120,5 +122,6 @@ ima 不返回 token 用量，所以 OpenAI 的 `usage` 一律写 0。
 ## 前端脚本里读到的活动接口族
 
 ima 网页版的 bundle 里有一组操作位接口（`query_res_slots`、`get_available_activities`、
-`get_activity_info`、`complete_activity`、`report_activity` 等），前缀由运行时配置下发，
-插件没有硬编码它们；这里记下来是为了说明「活动」这一块上游还在演进，抓到新前缀时可以再加。
+`get_activity_info`、`complete_activity`、`report_activity` 等）。1.0.21 已接入只读
+`activity_tab/query_res_slots`（含 `_nl` 回退）做奖励发现，并在额度卡/卡片动作里跳官方
+领取页；`complete_activity` / `report_activity` 等写端点未验证，不自动领、不绕过 403。

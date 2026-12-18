@@ -6,7 +6,9 @@
 //   ③ 模型条目字段齐全、没有 NaN；
 //   ④ 签到 outcome 是否都在契约的六个值里；
 //   ⑤ 仓库里有没有把真 token 写进代码或文档；
-//   ⑥ README 是否只讲功能、该有的小节都在。
+//   ⑥ 源码/文档有没有 U+FFFD 或异常控制字符；
+//   ⑦ README 是否只讲功能、该有的小节都在；
+//   ⑧ provider-only，不挂同包 tool 钩子。
 //
 // 退出码 0 = 全过。
 
@@ -142,7 +144,23 @@ for (const file of walk(ROOT)) {
 if (leaks.length) fail("凭据泄漏", `疑似真 token：${[...new Set(leaks)].join(", ")}`)
 else ok("凭据泄漏", "没有长 token")
 
-// ⑥ README
+// ⑥ 编码纪律：U+FFFD / 异常控制字符（覆盖源码注释、测试与文档）
+const encodingBad = []
+for (const file of walk(ROOT)) {
+  if (![".mjs", ".js", ".json", ".md", ".yml", ".yaml", ".html", ".py"].includes(extname(file))) continue
+  const text = readFileSync(file, "utf8")
+  const rel = file.slice(ROOT.length + 1)
+  if (text.includes("\uFFFD")) encodingBad.push(`${rel}: U+FFFD`)
+  const ctrl = [...text].findIndex((ch) => {
+    const c = ch.codePointAt(0)
+    return c < 32 && c !== 9 && c !== 10 && c !== 13
+  })
+  if (ctrl >= 0) encodingBad.push(`${rel}: 控制字符 @${ctrl}`)
+}
+if (encodingBad.length) fail("编码纪律", encodingBad.join("; "))
+else ok("编码纪律", "无 U+FFFD / 异常控制字符")
+
+// ⑦ README
 const readme = read("README.md")
 if (/fork|分支自|与其他插件|插件对比|优缺点对比/i.test(readme)) {
   fail("README 表述", "出现 fork / 对比 / 与其他插件差异这类不该写的内容")
@@ -162,7 +180,7 @@ if (existsSync(join(ROOT, "docs", "discovery.md"))) {
   fail("发现矩阵", "缺 docs/discovery.md")
 }
 
-// ⑦ provider-only：不挂同包 tool 钩子，也没有独立 ./tools 入口或 tools.mjs
+// ⑧ provider-only：不挂同包 tool 钩子，也没有独立 ./tools 入口或 tools.mjs
 const pkg = JSON.parse(read("package.json"))
 const toolsExport = typeof pkg.exports === "object" ? pkg.exports?.["./tools"] : undefined
 if (toolsExport || pkg.files?.includes("tools.mjs") || /ImaToolsPlugin/.test(read("index.mjs"))) {

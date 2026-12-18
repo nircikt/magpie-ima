@@ -1,13 +1,11 @@
-// tests/regression8.test.mjs —— 第五轮（1.0.13）回归锁：429 分类必须落 failCredit
+// tests/regression8.test.mjs —— 429 分类回归锁（1.0.21 起为纯 rate 口径）
 //
 // 现场证据：换 deepseek/glm 模型后「读不到上下文」，实为 code 3 瞬时限流被宿主
 // 指数重试放大：routing/*.jsonl 单请求 tries 里 8 条 `429 fail=rate again=1000/
 // 2000/4000/8000/16000`，单请求 50–95s 挂死、反复打上游、最终失败。
-// 根因（battle-tested A3 / contract §P3.3）：429 错误体文案决定网关分类——
-// 只含 rate 词 → failRate → 指数退避；同时含 creditWords+brokeWords →
-// failCredit → 立即透传（retry-after 头无效）。
-// 本轮把三处 busy 措辞改为同时命中 rate+credit+broke，并明说「不是欠费」，
-// 避免 agent 把瞬时限流误读成欠费。本文件锁住分类词表，防止回退成纯 rate。
+// 1.0.13 曾把 busy 措辞改成 rate+credit+broke 以避开 failRate 指数重试；
+// 1.0.21 实测上游 code3 仅 5–10s 自愈，credit 词反而让宿主整账号 rest 30min。
+// 现在 busy 用纯 rate 文案 + 插件内部 pacing/有界重试；本文件锁住「不含 credit/broke」。
 
 import assert from "node:assert/strict"
 import { test, after } from "node:test"
@@ -51,7 +49,7 @@ const record = (uid) => ({
 
 const pluginWith = (fetchStub) =>
   ImaPlugin(
-    { client: { app: { log: () => {} }, auth: { set: async () => {} } }, magpie: { option: () => undefined } },
+    { client: { app: { log: () => {} }, auth: { set: async () => {} } }, magpie: { option: (_p, k) => ({ busyRetries: 0, minSendIntervalMs: 0 })[k] } },
     { fetch: fetchStub },
   )
 
@@ -79,20 +77,19 @@ async function chatError(fetchStub) {
 
 const classify = (label, message, retryAfter) => {
   assert.ok(RATE.test(message), `${label} 应含限流词：${message}`)
-  assert.ok(CREDIT.test(message), `${label} 应含 credit 词（否则落 failRate 指数重试）：${message}`)
-  assert.ok(BROKE.test(message), `${label} 应含 broke 词（否则落 failRate 指数重试）：${message}`)
-  assert.ok(NOT_BALANCE.test(message), `${label} 应明说不是欠费：${message}`)
+  assert.ok(!CREDIT.test(message), `${label} 不应含 credit 词（否则宿主 failCredit 整账号 rest 30min）：${message}`)
+  assert.ok(!BROKE.test(message), `${label} 不应含 broke 词：${message}`)
   if (retryAfter !== null) assert.ok(retryAfter, `${label} 应自带 Retry-After：${retryAfter}`)
 }
 
-test("A3：业务码 3 → 429 落 failCredit（rate+credit+broke，明说非欠费）", async () => {
+test("A3：业务码 3 → 429 纯 rate（不含 credit/broke，避免整账号 rest 30min）", async () => {
   const r = await chatError(qaStub(jsonRes({ code: 3, msg: "操作过于频繁" })))
   assert.equal(r.status, 429)
   assert.equal(r.signIn, "kept")
   classify("code3", r.message, r.retryAfter)
 })
 
-test("A3：上游 HTTP 429 → 429 落 failCredit（rate+credit+broke）", async () => {
+test("A3：上游 HTTP 429 → 429 纯 rate（不含 credit/broke）", async () => {
   const r = await chatError(qaStub(jsonRes({ code: 429, msg: "too many requests" }, 429)))
   assert.equal(r.status, 429)
   classify("http429", r.message, r.retryAfter)
@@ -107,7 +104,7 @@ test("AK6：上游 402 欠费分支保留终局状态，不带 Retry-After", asy
   assert.equal(r.signIn, "kept")
 })
 
-test("A3：流式错误帧 busy 提示同口径（rate+credit+broke）", async () => {
+test("A3：流式错误帧 busy 提示同口径（纯 rate，不含 credit/broke）", async () => {
   const sse = (events) =>
     new Response(events.map(([n, d]) => `event: ${n}\ndata: ${JSON.stringify(d)}\n\n`).join(""), {
       status: 200,
@@ -123,7 +120,6 @@ test("A3：流式错误帧 busy 提示同口径（rate+credit+broke）", async (
     .find((j) => j.error)
   assert.ok(err?.error, `应有错误帧：${text.slice(0, 120)}`)
   assert.ok(RATE.test(err.error.message), `应含限流词：${err.error.message}`)
-  assert.ok(CREDIT.test(err.error.message), `应含 credit 词：${err.error.message}`)
-  assert.ok(BROKE.test(err.error.message), `应含 broke 词：${err.error.message}`)
-  assert.ok(NOT_BALANCE.test(err.error.message), `应明说不是欠费：${err.error.message}`)
+  assert.ok(!CREDIT.test(err.error.message), `不应含 credit 词（避免整账号 rest 30min）：${err.error.message}`)
+  assert.ok(!BROKE.test(err.error.message), `不应含 broke 词：${err.error.message}`)
 })

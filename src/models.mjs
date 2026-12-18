@@ -82,6 +82,8 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
   const models = {}
   const index = new Map()
   const byWire = new Map()
+  // wire id 反查先到先得（免费 KB 先跑）：同 wire 跨 type 时不让 copilot 覆盖 free。
+  const putWire = (id, v) => { if (!byWire.has(id)) byWire.set(id, v) }
   const used = new Set()
   // 两套目录里会重复出现同一个账号自定义模型：先到先得（免费目录先跑），只列一次
   const taken = new Set()
@@ -116,7 +118,7 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
       used.add(id)
       models[id] = entry(id, shown, thinking, { free, rate }, { wireId: modelId })
       index.set(id, { id, name: shown, type, modelId, robot, thinking, free, rate })
-      byWire.set(modelId, { id, name: shown, type, modelId, robot, thinking, free, rate })
+      putWire(modelId, { id, name: shown, type, modelId, robot, thinking, free, rate })
 
       // 免费模型用 sub_model_infos 带一个深度思考变体，独立成模型用户才能选。
       for (const sub of Object.values(row?.sub_model_infos ?? {})) {
@@ -138,7 +140,7 @@ export function buildCatalog(kbRows = [], copilotRows = [], { includeCopilot = t
         const subName = `${shown} Think`
         models[subId] = entry(subId, subName, true, { free, rate }, { wireId: subModelId })
         index.set(subId, { id: subId, name: subName, type: subType, modelId: subModelId, robot, thinking: true, free, rate })
-        byWire.set(subModelId, { id: subId, name: subName, type: subType, modelId: subModelId, robot, thinking: true, free, rate })
+        putWire(subModelId, { id: subId, name: subName, type: subType, modelId: subModelId, robot, thinking: true, free, rate })
       }
     }
   }
@@ -157,7 +159,7 @@ export function staticModels({ staticConfig = false } = {}) {
   for (const [id, name, type, modelId, thinking] of STATIC_MODELS) {
     models[id] = entry(id, name, thinking, { free: true, rate: null }, { staticConfig, wireId: modelId })
     index.set(id, { id, name, type, modelId, robot: ROBOT.KB, thinking, free: true, rate: null })
-    byWire.set(modelId, { id, name, type, modelId, robot: ROBOT.KB, thinking, free: true, rate: null })
+    if (!byWire.has(modelId)) byWire.set(modelId, { id, name, type, modelId, robot: ROBOT.KB, thinking, free: true, rate: null })
   }
   return { models, index, byWire }
 }

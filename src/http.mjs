@@ -99,7 +99,7 @@ export function cookieFor(account) {
     .join("; ")
 }
 
-export function headersFor(account, { sse = false, clientType, ua } = {}) {
+export function headersFor(account, { sse = false, clientType, ua, accept } = {}) {
   const cookie = cookieFor(account)
   const token = String(account?.access || "")
   const h = {
@@ -107,13 +107,25 @@ export function headersFor(account, { sse = false, clientType, ua } = {}) {
     from_browser_ima: "1",
     "x-ima-bkn": bkn(token),
     "content-type": "application/json; charset=utf-8",
-    accept: sse ? "text/event-stream" : "application/json",
+    accept: accept || (sse ? "text/event-stream" : "application/json"),
     "user-agent": ua || API_UA,
     origin: HOST,
     referer: HOST + "/",
   }
-  if (clientType) h["x-ima-client-type"] = String(clientType)
+  // 桌面 CLIENT-TYPE 决定服务端给哪套目录；显式头与 cookie 内字段同口径。
+  const ct = clientType || account?.clientType
+  if (ct) h["x-ima-client-type"] = String(ct)
   return h
+}
+
+/** 去掉内层重复的 `ima:` 前缀（envelope 已带前缀，外层分支不再二次拼接）。 */
+export function stripImaPrefix(s) {
+  return String(s ?? "").replace(/^ima:\s*/i, "")
+}
+
+/** 600001 的瞬态「服务繁忙」形态：ImaError 与普通带码错误共用同一判据。 */
+export function isBusy600001(code, message) {
+  return Number(code) === 600001 && /繁忙|稍后|稍候|busy|rate|限流|频繁/i.test(String(message ?? ""))
 }
 
 export class ImaError extends Error {
@@ -123,10 +135,13 @@ export class ImaError extends Error {
     this.code = Number(code) || 0
     this.status = Number(status) || 0
     this.kind = kind
-    this.auth = AUTH_CODES.has(this.code) || this.status === 401
+    // 600001 既可能是「会话被拒」也可能是「服务繁忙」：带繁忙/稍后文案时按瞬态
+    // busy 处理（可重试），不应当登录失效去轮换 refresh / 标 expired。
+    const busy600001 = isBusy600001(this.code, message)
+    this.auth = (this.code === 41 || (this.code === 600001 && !busy600001)) || this.status === 401
     this.session = SESSION_CODES.has(this.code) || this.auth
     // HTTP 429 是网关/边缘限流，不一定是 ima 的业务码 3；两者都要走 429 分支。
-    this.busy = this.code === BUSY_CODE || this.status === 429
+    this.busy = this.code === BUSY_CODE || this.status === 429 || busy600001
     this.notAllowed = this.code === NOT_ALLOWED_CODE
     /** Copilot 算力/权益拒绝：终局账号态，不该被当成可重试 502 反复撞上游。 */
     this.copilotDenied = this.code === COPILOT_DENIED_CODE
@@ -155,6 +170,7 @@ export function isAuthFailure(err) {
   if (err instanceof ImaError) return err.auth
   if (err.network) return false
   const code = Number(err.code)
+  if (code === 600001 && isBusy600001(code, err.message ?? err.msg)) return false
   if (code === 41 || code === 600001) return true
   return Number(err.status) === 401
 }

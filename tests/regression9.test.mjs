@@ -127,7 +127,8 @@ test("300104：流中途 COMPLETED 错误帧带 Copilot 指引，不是空消息
     .find((j) => j.error)
   assert.ok(err?.error, `应有错误帧：${text.slice(0, 160)}`)
   assert.match(err.error.message, /300104/)
-  assert.match(err.error.message, /Copilot 算力\/权益不足/)
+  assert.match(err.error.message, /余额不足|额度不足/)
+  assert.match(err.error.message, /无需重试/)
 })
 
 test("300104：aggregateOpenAI 抛出同码业务错误，不吞成空回答", async () => {

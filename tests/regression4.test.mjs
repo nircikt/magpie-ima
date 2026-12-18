@@ -1,9 +1,8 @@
 // tests/regression4.test.mjs —— 第四轮（1.0.9）回归锁
 //
-// 第四轮把流式错误帧的 busy 文案补齐为限流口径；第五轮（1.0.13）按
-// battle-tested A3 修正：纯限流文案落宿主 failRate → 指数重试放大 8 次/50–95s，
-// 改为同时命中 credit+broke（failCredit 立即透传）且明说「不是欠费」。本轮锁住：
-//   1. 流式 streamOpenAI 的错误帧 busy 提示同时命中 rate+credit+broke。
+// 1.0.21 起 busy 用纯 rate 文案（不含 credit/broke），配合内部 pacing/有界重试；
+// 避免宿主把瞬时限流判成 failCredit 整账号 rest 30min。本轮锁住：
+//   1. 流式 streamOpenAI 的错误帧 busy 提示为纯 rate 口径。
 //   2. aggregateOpenAI 一旦判定失败立刻掐上游 reader，不陪跑剩余流（付费模型止损）。
 
 import assert from "node:assert/strict"
@@ -46,15 +45,14 @@ const framesOf = async (res) => {
     .filter(Boolean)
 }
 
-test("流式错误帧：busy 提示同时命中 rate+credit+broke（failCredit 不指数重试）", async () => {
+test("流式错误帧：busy 提示纯 rate（不含 credit/broke，不整账号 rest）", async () => {
   const res = streamOpenAI(sse([["MESSAGE", { Text: "hi" }], ["COMPLETED", { Code: 3 }]]), "hy3", { idleMs: 5000 })
   const frames = await framesOf(res)
   const err = frames.find((f) => f.error)
   assert.ok(err, "code 3 应产生错误帧")
   assert.ok(RATE.test(err.error.message), `应含限流词：${err.error.message}`)
-  assert.ok(CREDIT.test(err.error.message), `应含 credit 词：${err.error.message}`)
-  assert.ok(BROKE.test(err.error.message), `应含 broke 词：${err.error.message}`)
-  assert.match(err.error.message, /非欠费|没有欠费/, `应明说不是欠费：${err.error.message}`)
+  assert.ok(!CREDIT.test(err.error.message), `不应含 credit 词（避免整账号 rest 30min）：${err.error.message}`)
+  assert.ok(!BROKE.test(err.error.message), `不应含 broke 词：${err.error.message}`)
 })
 
 test("流式错误帧：auth 提示仍标登录失效", async () => {

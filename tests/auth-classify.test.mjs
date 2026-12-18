@@ -80,11 +80,13 @@ async function withDeadProxy(fn) {
 
 // ─── 纯判据 ─────────────────────────────────────────────────────────────────
 
-test("isAuthFailure：业务码 41 / 600001、HTTP 401 才算登录失效", () => {
+test("isAuthFailure：业务码 41 / 非繁忙 600001、HTTP 401 才算登录失效", () => {
   assert.equal(isAuthFailure(Object.assign(new Error("x"), { code: 41 })), true)
-  assert.equal(isAuthFailure(Object.assign(new Error("x"), { code: 600001 })), true)
+  assert.equal(isAuthFailure(Object.assign(new Error("会话被拒"), { code: 600001 })), true)
   assert.equal(isAuthFailure(Object.assign(new Error("x"), { status: 401 })), true)
   assert.equal(isAuthFailure(new ImaError("ima: 登录过期", { code: 600001, status: 200 })), true)
+  assert.equal(isAuthFailure(Object.assign(new Error("服务繁忙，请稍后再试"), { code: 600001 })), false)
+  assert.equal(isAuthFailure(new ImaError("ima: 服务繁忙，请稍后再试", { code: 600001, status: 200 })), false)
 })
 
 test("isAuthFailure：网络、限流、上游 5xx、403 都不算登录失效", () => {

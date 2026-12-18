@@ -15,7 +15,7 @@ src/login-qr.mjs     微信扫码三步 + 本机登录页
 src/login-local.mjs  本机客户端 profile（DPAPI）+ 种子文件
 src/models.mjs       两套目录 → magpie 模型条目
 src/chat.mjs         OpenAI ↔ ima 单问会话、SSE 事件翻译
-src/activity.mjs     余额、活动日历、流水、领取、签到判定
+src/activity.mjs     余额、活动日历、流水、奖励位发现、领取、签到判定
 src/usage.mjs        额度卡片
 scripts/check.mjs    发版前静态自检（不连网）
 scripts/doctor.mjs   一条命令体检（连网、只读，--checkin 才写）
@@ -52,4 +52,5 @@ docs/protocol.md     实测协议事实与复现命令
 - system/developer 里的 `<system-reminder>`、技能目录、工作区规则是任务事实，必须原样带入 ima 的单问请求，不能当噪声删掉；
 - ima 上游只有单问字符串，没有原生 function calling；本插件不提供 `tool` 钩子、本机文件工具或文本工具桥；
 - 模型能力位必须如实声明 `toolcall:false`；不要为了 agent 形态伪造工具调用；
-- 历史消息只做角色/文本拼接，单条历史保留 2000 字上限，当前用户任务不截断。
+- 历史消息只做角色/文本拼接，单条历史保留 2000 字上限（头尾保留），总预算默认 6000 字符，当前用户任务不截断。
+- 奖励位只读发现；`open-claim` 只跳官方 http(s) 领取页，不伪造客户端身份、不绕过服务端 403。

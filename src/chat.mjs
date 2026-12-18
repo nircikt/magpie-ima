@@ -11,7 +11,7 @@
 // ima 不返回 token 用量，所以 usage 一律写 0 —— 绝不按字符数编。
 
 import { randomBytes } from "node:crypto"
-import { COPILOT_DENIED_CODE } from "./constants.mjs"
+import { CARRY_CHAR_BUDGET, COPILOT_DENIED_CODE, COPILOT_DENIED_HINT } from "./constants.mjs"
 import { ImaError, numericLike } from "./http.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
@@ -36,86 +36,136 @@ export function partText(content) {
     .join("\n")
 }
 
-/**
- * DSH（以及别的客户端）会把 AGENTS.md、运行时上下文、技能目录当 **user 消息**
- * 追加在真正的任务后面。这些不是问题：当成最后一问，ima 会回答「技能目录里
- * 没有这个任务」。所以要从提问与历史里滤掉。
- */
-export function isContextMessage(m) {
-  const text = partText(m?.content).trim()
-  return (
-    text.startsWith("<system-reminder>") ||
-    text.startsWith("Current runtime context.") ||
-    text.includes("<available_skills>") ||
-    text.includes("The following workspace instructions are relevant")
-  )
+// 上下文块（reminder / 技能目录）整块切走，剩余正文才是任务。混合「任务+reminder」
+// 消息不再被整条当上下文丢弃（旧裸 includes 会误杀真实任务 → 答非所问或 400）。
+const CONTEXT_BLOCK_RES = [
+  /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/g,
+  /<available_skills>[\s\S]*?(?:<\/available_skills>|$)/g,
+]
+const CONTEXT_PREFIXES = ["Current runtime context.", "The following workspace instructions are relevant"]
+
+export function stripContextBlocks(text) {
+  let s = String(text ?? "")
+  for (const re of CONTEXT_BLOCK_RES) s = s.replace(re, "")
+  return s.trim()
 }
 
-function messageText(m) {
-  return m && typeof m === "object" ? partText(m.content).trim() : ""
+export function extractContextBlocks(text) {
+  const s = String(text ?? "")
+  const out = []
+  for (const re of CONTEXT_BLOCK_RES) {
+    const m = s.match(re)
+    if (m) out.push(...m)
+  }
+  const trimmed = s.trim()
+  if (CONTEXT_PREFIXES.some((p) => trimmed.startsWith(p))) out.push(trimmed)
+  return out
+}
+
+/** 整条消息就是上下文块（无剩余任务）才算 context；混合消息保留任务部分。 */
+export function isContextMessage(m) {
+  const text = partText(m?.content).trim()
+  if (!text) return false
+  if (CONTEXT_PREFIXES.some((p) => text.startsWith(p))) return true
+  return stripContextBlocks(text) === ""
+}
+
+/** 消息里的任务正文：切掉上下文块；纯上下文前缀消息返回空。 */
+function taskText(m) {
+  const raw = partText(m?.content)
+  const trimmed = raw.trim()
+  if (CONTEXT_PREFIXES.some((p) => trimmed.startsWith(p))) return ""
+  return stripContextBlocks(raw)
 }
 
 export function systemText(messages) {
   return (Array.isArray(messages) ? messages : [])
-    .filter((m) => (m?.role === "system" || m?.role === "developer") && !isContextMessage(m))
-    .map(messageText)
+    .filter((m) => m?.role === "system" || m?.role === "developer")
+    .map(taskText)
     .filter(Boolean)
     .join("\n\n")
 }
 
 /**
- * system/developer 角色里塞进来的运行时上下文、技能目录、工作区规则，不能丢：
- * 它们正是 agent 当前任务的事实来源。ima 只认一个 question 字符串，因此把它们
- * 作为「已提供上下文」附在真正任务后面，而不是当成独立问题或静默删掉。
+ * system/developer/user 里塞进来的运行时上下文、技能目录、工作区规则不能丢：
+ * 它们是 agent 当前任务的事实来源。整块提取（含混合消息里的 reminder 段），
+ * 作为「已提供上下文」附在真正任务后面。
  */
 export function contextText(messages) {
-  const blocks = (Array.isArray(messages) ? messages : [])
-    .filter((m) => (m?.role === "system" || m?.role === "developer" || m?.role === "user") && isContextMessage(m))
-    .map(messageText)
-    .filter(Boolean)
+  const blocks = []
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!["system", "developer", "user"].includes(m?.role)) continue
+    for (const b of extractContextBlocks(partText(m?.content))) if (!blocks.includes(b)) blocks.push(b)
+  }
   if (!blocks.length) return ""
   return "以下是客户端已经提供的上下文、技能目录与工作区规则，请直接当作事实使用：\n\n" + blocks.join("\n\n")
 }
 
-/** 最后一条有文字的 user 消息；工具回执不是问题。 */
+/** 最后一条有任务正文的 user 消息；工具回执不是问题。 */
 export function lastUser(messages) {
   const list = Array.isArray(messages) ? messages : []
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i]
     if (m?.role !== "user" || isContextMessage(m)) continue
-    // 最后一条普通 user 就是本轮问题；空内容应让上层报 400，不能倒回去
-    // 把更早的旧问题当成这一轮。
-    return { text: messageText(m), index: i }
+    // 最后一条普通 user 就是本轮问题；空内容也应报 400，不能倒回去拿旧问题。
+    return { text: taskText(m), index: i }
   }
   return { text: "", index: -1 }
 }
 
-/** 每轮都捎上最近几轮：ima 单问会话服务端不记历史，复用 session 也得带客户端上下文。 */
-export function transcript(messages, lastIndex, limit = 8) {
+const clipTurn = (s, max = 2000) => {
+  const t = String(s ?? "")
+  if (t.length <= max) return t
+  const half = Math.floor(max / 2)
+  return t.slice(0, half) + "\n…[中段省略]…\n" + t.slice(-half)
+}
+
+/**
+ * 每轮捎最近几轮：ima 单问会话服务端不记历史。按**总字符预算**从新到旧整条纳入，
+ * 最早超预算的整条丢并加省略说明，最新一条保底；assistant 长回答头尾保留（结论不丢）；
+ * tool 回执降级为一句占位带入，不再静默丢。
+ */
+export function transcript(messages, lastIndex, limit = 8, budget = CARRY_CHAR_BUDGET) {
   const list = Array.isArray(messages) ? messages.slice(0, Math.max(0, lastIndex)) : []
   const turns = []
   for (const m of list) {
-    if (!["user", "assistant"].includes(m?.role) || isContextMessage(m)) continue
-    const text = messageText(m)
+    const role = m?.role
+    if (!["user", "assistant", "tool"].includes(role)) continue
+    // tool 回执只留一句占位，不把工具原文伪装成对话正文，也不静默丢掉「有一轮工具」。
+    let text = role === "tool" ? "[工具回执（内容略）]" : taskText(m)
+    text = String(text ?? "").trim()
     if (!text) continue
-    turns.push({ role: m.role, text: text.slice(0, 2000) })
+    turns.push({ role, text: clipTurn(text) })
   }
   const n = Number(limit)
-  const kept = Number.isFinite(n) && n > 0 ? turns.slice(-Math.floor(n)) : []
+  const bounded = !Number.isFinite(n) || n <= 0 ? [] : turns.slice(-Math.floor(n))
+  const b = Number(budget)
+  const cap = Number.isFinite(b) && b > 0 ? b : CARRY_CHAR_BUDGET
+  const kept = []
+  let used = 0
+  let dropped = 0
+  for (let i = bounded.length - 1; i >= 0; i--) {
+    const t = bounded[i]
+    const cost = t.text.length + 16
+    if (kept.length && used + cost > cap) { dropped = bounded.length - kept.length; break }
+    kept.unshift(t)
+    used += cost
+  }
   if (!kept.length) return ""
+  const note = dropped > 0 ? `（更早的 ${dropped} 条历史因长度省略）\n\n` : ""
   return (
-    "以下是本次对话之前的内容，供你参考：\n\n" +
-    kept.map((t) => `${t.role === "user" ? "User" : "Assistant"}: ${t.text}`).join("\n\n") +
+    "以下是本次对话之前的内容，供你参考：\n\n" + note +
+    kept.map((t) => `${t.role === "user" ? "User" : t.role === "tool" ? "Tool" : "Assistant"}: ${t.text}`).join("\n\n") +
     "\n\n现在回答新的问题。"
   )
 }
 
-/** 一个对话的稳定 id：magpie 的 sessionID 优先，否则第一条 user 文本。 */
+/** 一个对话的稳定 id：magpie 的 sessionID 优先，否则第一条 user 任务文本。 */
 export function conversationOf(messages, sessionId) {
   if (sessionId) return "session:" + String(sessionId).slice(0, 160)
   const list = Array.isArray(messages) ? messages : []
-  const first = list.find((m) => m?.role === "user" && !isContextMessage(m) && messageText(m))
-  return first ? "first:" + messageText(first).slice(0, 400) : ""
+  const first = list.find((m) => m?.role === "user" && taskText(m))
+  return first ? "first:" + taskText(first).slice(0, 400) : ""
 }
 
 function firstText(candidates) {
@@ -216,13 +266,14 @@ export async function readImaStream(res, onEvent, { idleMs = 45_000, signal } = 
   let data = []
   let timer = null
   let kick = null
-  // 首字前收紧：连 THINKING 都没有的静默按 idleMs 的 40%（下限 15s）判死，
-  // 上游「接了连接但不吐字」不用干等满 45s。收到任一内容事件后恢复全额。
+  // 首字前收紧：连 THINKING 都没有的静默按 idleMs 的 50%（下限 25s）判死，
+  // 免费模型排队/慢首字（实测 TTFT 可达 20s+）不被误判；QA_START/SESSION_START
+  // 视为「连接存活」重置首字窗口（仍不算正文续期）。收到内容事件后恢复全额。
   let sawContent = false
   const arm = () => {
     if (timer) clearTimeout(timer)
     if (!idleMs) return
-    const wait = sawContent ? idleMs : Math.min(idleMs, Math.max(15_000, Math.floor(idleMs * 0.4)))
+    const wait = sawContent ? idleMs : Math.min(idleMs, Math.max(25_000, Math.floor(idleMs * 0.5)))
     timer = setTimeout(() => kick?.(new ImaError(`ima 回答中断：${Math.round(wait / 1000)}s 没有新内容（body 空闲）`, { kind: "timeout" })), wait)
     timer.unref?.()
   }
@@ -234,15 +285,17 @@ export async function readImaStream(res, onEvent, { idleMs = 45_000, signal } = 
     else signal.addEventListener("abort", onAbort, { once: true })
   }
   const CONTENT_EVENTS = new Set(["MESSAGE", "THINKING", "STRUCTURED_BLOCK"])
+  const ALIVE_EVENTS = new Set(["QA_START", "SESSION_START"])
   const flush = () => {
     if (!event && !data.length) return
     const raw = data.join("\n")
     const name = event || "message"
     event = ""
     data = []
-    // 只有内容类事件才续期看门狗。HEARTBEAT / QA_START / SESSION_START /
-    // SUGGEST_QUESTION 的 data: 行不算「上游还活着」。
+    // 只有内容类事件才把 sawContent 置真并恢复全额看门狗。QA_START/SESSION_START
+    // 只在首字前重置收紧窗口；HEARTBEAT / SUGGEST_QUESTION 不续期。
     if (CONTENT_EVENTS.has(name) && raw) { sawContent = true; arm() }
+    else if (ALIVE_EVENTS.has(name) && !sawContent) arm()
     // 同一事件只 JSON.parse 一次，doc 传给三个提取函数复用（旧签名兼容）。
     onEvent(name, raw, eventObject(raw))
   }
@@ -331,6 +384,8 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
       start(controller) {
         let closed = false
         let sawText = false
+        let sawReasoning = false
+        let bufferedReasoning = ""
         let terminalSeen = false
         const frame = (obj) => {
           if (closed) return
@@ -356,7 +411,15 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
           try { stop.fn?.() } catch {}
           // 零正文不能 finish 成 stop：宿主会记一次「成功的空回答」，
           // agent 拿到空串当结论，错误分类完全失效。
-          if (!sawText) return fail(new ImaError("ima 没有返回任何内容", { kind: "shape" }))
+          // 普通模型上游偶尔也带 THINKING：有正文时不泄露思考；只有整轮正文为空、
+          // 思考非空时，把思考作为 reasoning_content 发出去（推理模型名不含 think
+          // 也不会变成 502 空回答）。
+          if (!sawText && bufferedReasoning) {
+            delta({ reasoning_content: bufferedReasoning })
+            sawReasoning = true
+            bufferedReasoning = ""
+          }
+          if (!sawText && !sawReasoning) return fail(new ImaError("ima 没有返回任何内容", { kind: "shape" }))
           frame({
             id,
             object: "chat.completion.chunk",
@@ -374,12 +437,14 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
           // 错误已判定：先掐上游 reader，别陪跑到上游自然结束（付费模型还在扣算力）。
           try { stop.fn?.() } catch {}
           const code = Number(err?.code ?? 0) || 0
+          // busy 用纯 rate 文案（不含 credit/broke 词）：宿主 failRate 短 rest +
+          // 少量 again 自愈，而不是 failCredit 整账号 rest 30min。
           const hint = err?.auth
             ? "（登录已失效，请重新登录）"
             : err?.busy
-              ? "（请求过于频繁，触发限流；非欠费/余额不足，无需充值，稍等几秒）"
+              ? "（请求过于频繁，触发限流；稍等几秒重试即可）"
               : err?.copilotDenied
-                ? "（Copilot 算力/权益不足，请先领取每日福利或充值；免费知识库模型仍可用）"
+                ? COPILOT_DENIED_HINT
                 : ""
           frame({
             error: {
@@ -406,11 +471,17 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
           const bad = eventError(name, raw, doc)
           if (bad) return fail(bad)
           if (name === "COMPLETED" || name === "CLOSE") terminalSeen = true
+          // THINKING 只走 reasoning_content 独立通道（不混入正文）。显式思考模型
+          // 实时转发；其它模型先缓存，只有整轮没正文时才在 finish 补发。
           if (name === "THINKING" || name === "STRUCTURED_BLOCK") {
             const t = eventThinking(raw, doc)
-            if (t && includeReasoning) {
-              sawText = true
-              delta({ reasoning_content: t })
+            if (t) {
+              bufferedReasoning += t
+              if (includeReasoning && bufferedReasoning) {
+                delta({ reasoning_content: bufferedReasoning })
+                sawReasoning = true
+                bufferedReasoning = ""
+              }
             }
           }
           // MESSAGE / STRUCTURED_BLOCK 是已知正文事件；非控制、非心跳的未知
@@ -469,7 +540,7 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs, includeRea
         try { ctl.abort() } catch {}
         return
       }
-      if (includeReasoning && (name === "THINKING" || name === "STRUCTURED_BLOCK")) thinking += eventThinking(raw, doc)
+      if (name === "THINKING" || name === "STRUCTURED_BLOCK") thinking += eventThinking(raw, doc)
       if (name === "MESSAGE" || name === "STRUCTURED_BLOCK" || (!CONTROL.has(name) && !IGNORED.has(name))) {
         text += eventText(raw, doc)
       }
@@ -490,6 +561,9 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs, includeRea
   // 零正文不是成功：上游 200 但只有 COMPLETED、空 body、或答案在插件不认识的
   // 事件里时，必须报错而不是返回 finish_reason:"stop" 的空回答。
   if (!text && !thinking) throw new ImaError("ima 没有返回任何内容", { kind: "shape" })
+  // 普通模型不泄露上游 THINKING；推理模型或「只有思考、没有正文」的模型才回
+  // reasoning_content。绝不把思考拼进正文。
+  const showReasoning = !!thinking && (includeReasoning || !text)
   return {
     id: chunkId(),
     object: "chat.completion",
@@ -498,7 +572,7 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs, includeRea
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: text, ...(thinking ? { reasoning_content: thinking } : {}) },
+        message: { role: "assistant", content: text, ...(showReasoning ? { reasoning_content: thinking } : {}) },
         finish_reason: "stop",
       },
     ],

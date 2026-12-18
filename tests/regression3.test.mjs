@@ -2,8 +2,8 @@
 //
 // 锁住本轮确认并修复的契约/效率偏离，防止回退：
 //   1. 目录全失败兜底必须标 magpie.fellBack；局部成功不能标。
-//   2. busy/code3 与上游 429 的错误体同时命中 rate+credit+broke（宿主 failCredit，
-//      立即透传不指数重试，battle-tested A3），并明说「不是欠费」；402 保留欠费措辞。
+//   2. busy/code3 与上游 429 的错误体为纯 rate 口径（不含 credit/broke），
+//      避免宿主 failCredit 整账号 rest 30min；402 保留欠费措辞。
 //   3. aside 窗口不编造 used:0。
 //   4. package.json summary 是 {en,zh} 且各 ≤300 字节。
 //   5. SSE 看门狗首字前收紧、收到内容后恢复全额。
@@ -56,7 +56,7 @@ const record = (uid) => ({
 
 const pluginWith = (fetchStub) =>
   ImaPlugin(
-    { client: { app: { log: () => {} }, auth: { set: async () => {} } }, magpie: { option: () => undefined } },
+    { client: { app: { log: () => {} }, auth: { set: async () => {} } }, magpie: { option: (_p, k) => ({ busyRetries: 0, minSendIntervalMs: 0 })[k] } },
     { fetch: fetchStub },
   )
 
@@ -109,22 +109,21 @@ const qaStub = (qaResponse) => async (input) => {
   return jsonRes({ code: 0 })
 }
 
-test("code 3（瞬时流控）→ 429 措辞同时命中 rate+credit+broke（宿主 failCredit 立即透传，不指数重试）", async () => {
+test("code 3（瞬时流控）→ 429 纯 rate 措辞（不含 credit/broke，不整账号 rest 30min）", async () => {
   const { status, message, retryAfter } = await chatErrorBody(qaStub(jsonRes({ code: 3, msg: "操作过于频繁" })))
   assert.equal(status, 429)
   assert.ok(RATE.test(message), `应含限流词：${message}`)
-  assert.ok(CREDIT.test(message), `应含 credit 词（否则落 failRate 指数重试）：${message}`)
-  assert.ok(BROKE.test(message), `应含 broke 词（否则落 failRate 指数重试）：${message}`)
-  assert.match(message, /没有欠费|非欠费/, `应明说不是欠费，避免 agent 误读：${message}`)
+  assert.ok(!CREDIT.test(message), `不应含 credit 词（否则宿主 failCredit 整账号 rest 30min）：${message}`)
+  assert.ok(!BROKE.test(message), `不应含 broke 词：${message}`)
   assert.ok(retryAfter, `429 必须自带 Retry-After：${retryAfter}`)
 })
 
-test("上游 HTTP 429 → 429 措辞同时命中 rate+credit+broke（failCredit 立即透传）", async () => {
+test("上游 HTTP 429 → 429 纯 rate 措辞（failRate 短 rest 自愈，不整账号 rest 30min）", async () => {
   const { status, message, retryAfter } = await chatErrorBody(qaStub(jsonRes({ code: 429, msg: "too many requests" }, 429)))
   assert.equal(status, 429)
   assert.ok(RATE.test(message), `应含限流词：${message}`)
-  assert.ok(CREDIT.test(message), `应含 credit 词：${message}`)
-  assert.ok(BROKE.test(message), `应含 broke 词：${message}`)
+  assert.ok(!CREDIT.test(message), `不应含 credit 词：${message}`)
+  assert.ok(!BROKE.test(message), `不应含 broke 词：${message}`)
   assert.ok(retryAfter, `429 必须自带 Retry-After：${retryAfter}`)
 })
 

@@ -39,8 +39,10 @@ const state = (globalThis[STATE_KEY] ??= {
   balanceInflight: new Map(),
   historyInflight: new Map(),
   activityInflight: new Map(),
+  rewardCache: new Map(),
+  rewardInflight: new Map(),
 })
-const { cache, balanceCache, historyCache, balanceInflight, historyInflight, activityInflight } = state
+const { cache, balanceCache, historyCache, balanceInflight, historyInflight, activityInflight, rewardCache, rewardInflight } = state
 // 缓存键必须带 token 指纹：同一 uid 换了一张坏票时，不能复用旧票的成功余额，
 // 否则鉴权失败被缓存掩盖。账号身份前缀用于按账号整体失效。
 const uidOf = (account) => accountIdentity(account)
@@ -261,6 +263,7 @@ export function invalidateHistoryCache(account) {
 export function invalidateActivityCache(account) {
   const prefix = `${uidOf(account)}|`
   for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k)
+  for (const k of rewardCache.keys()) if (k.startsWith(prefix)) rewardCache.delete(k)
 }
 export function invalidateBalanceCache(account) {
   const prefix = `${uidOf(account)}|`
@@ -272,9 +275,11 @@ export function clearActivityCaches() {
   cache.clear()
   balanceCache.clear()
   historyCache.clear()
+  rewardCache.clear()
   activityInflight.clear()
   balanceInflight.clear()
   historyInflight.clear()
+  rewardInflight.clear()
 }
 
 /** 今天的到账流水，按北京时间切日。 */
@@ -430,3 +435,58 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
 }
 
 export const _activity = { num, looksLikeDayRow }
+
+const REWARD_TTL_MS = 5 * 60_000
+const REWARD_FAIL_TTL_MS = 30_000
+
+/** 只读奖励位发现（activity_tab/query_res_slots，实测存在）。不领取、不写。 */
+export async function readRewardSlots(account, { fetchImpl, now = Date.now(), force = false } = {}) {
+  const key = keyOf(account)
+  const hit = rewardCache.get(key)
+  if (!force && hit && now - hit.at < (hit.failed ? REWARD_FAIL_TTL_MS : REWARD_TTL_MS)) {
+    if (hit.failed) return []
+    return hit.value
+  }
+  const flying = rewardInflight.get(key)
+  if (flying) return flying
+  const job = (async () => {
+    let value = []
+    let failed = false
+    try {
+      let env = null
+      try {
+        env = await postJson(EP.rewardSlots, { resSlotTypes: [10, 7], sceneType: 6 }, account, { timeout: 12_000, fetchImpl })
+      } catch {
+        env = await postJson(EP.rewardSlotsNl, { resSlotTypes: [10, 7], sceneType: 6 }, account, { timeout: 12_000, fetchImpl })
+      }
+      const rows = [env?.slot_data, env?.data?.slot_data, env?.slots, env?.data?.slots].find(Array.isArray) ?? []
+      value = rows
+        .map((r) => ({
+          title: String(r?.title ?? r?.desc ?? r?.description ?? ""),
+          reward: rewardAmount(r?.reward ?? r?.reward_text ?? ""),
+          jumpUrl: String(r?.pc_jump_url ?? r?.jump_url ?? ""),
+          status: numOrNull(r?.user_act_status ?? r?.status),
+          endTime: numOrNull(r?.end_time_ms),
+          raw: r,
+        }))
+        .filter((s) => s.title || s.jumpUrl)
+    } catch {
+      failed = true
+    }
+    rewardCache.set(key, { at: Date.now(), failed, value })
+    cap(rewardCache)
+    return value
+  })()
+  rewardInflight.set(key, job)
+  try {
+    return await job
+  } finally {
+    if (rewardInflight.get(key) === job) rewardInflight.delete(key)
+  }
+}
+
+/** 只有上游明确给 status=0 且未过期才算可领；缺字段不伪造成可领。 */
+export function isClaimableSlot(slot, now = Date.now()) {
+  if (!slot || slot.status !== 0) return false
+  return slot.endTime == null || slot.endTime > now
+}

@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 1.0.21 — 2026-12-18
+
+- **P0 免费限流不再整账号 rest 30min**：code3/HTTP429 改纯 rate 文案（不含 credit/broke），`maxConcurrency` 2→1（package 与 auth 同步），新增同账号最小发问间隔 `minSendIntervalMs`（默认 1500）与有界内部重试 `busyRetries`/`busyRetryWaitMs`（默认 2 次/4000ms）。仍忙才 surfaced 429 + Retry-After。
+- **上下文/历史**：混合「任务+reminder」不再整条丢弃；上下文块整块提取并去重，未闭合 reminder 也剥离。历史按总字符预算（默认 6000）从新到旧整条纳入，单条 2000 字头尾保留，tool 回执降级为占位。
+- **推理/看门狗**：THINKING 只走 `reasoning_content`；普通模型有正文时不泄露思考，整轮只有思考时补发，不再 502 空回答。首字前看门底下限 18s→25s，QA_START/SESSION_START 只重置首字前窗口。
+- **福利/奖励**：额度卡不再写「一般上午发放」；今日可领时明确需在官方客户端签到。新增只读奖励位发现 `activity_tab/query_res_slots`（含 `_nl` 回退），额度卡显示可领奖励，卡片动作「一键领取（开官方页）」只跳官方 http(s) 领取页，不代领、不绕过 403。奖励状态缺字段不伪造成可领；强制刷新/失效覆盖奖励缓存。
+- **Copilot/错误分层**：余额 0 时 Copilot 请求本地终局 402，不再白发上游撞 300104；300104 流式错误帧与非流式同口径（余额不足/额度不足、无需重试）。600001 带繁忙/稍后文案按瞬态 busy，不再误标 expired；普通带码错误同判据。其余错误分支去双 `ima:` 前缀。
+- **目录/请求头**：静态兜底同步 live 免费 8 模型（hy4-flash/hy4/deepseek-v4.1-flash/glm-5.3-flash 及 think），legacy hy3/hy4-preview 走别名；byWire 同 wire 冲突免费 KB 优先；`headersFor` 消费 accept/clientType。
+- **签到**：旧宿主不认 `action_required` 时，确定性 403 回 `inactive` 并冷却到次日零点，不再每 30s 重打非幂等写端点。
+- **回归 163 → 178**：新增 `tests/regression10.test.mjs` 15 条（pacing/重试/奖励位/open-claim/混合上下文/预算/静态目录/byWire/headers/看门狗/600001），并更新 package-contract/auth-classify/protocol-hardening/regression3/4/8/9。`node --test tests/*.test.mjs` 178/178，`node scripts/check.mjs` 全过。
+
 ## 1.0.20 — 2026-12-18
 
 - **修复 Copilot 300104 被塌成可重试 502**：实测算力余额为 0 / Copilot 权益未开通时，`robot_type=15` 的 `init_session`/`qa` 回 `200 + {code:300104,msg:"很抱歉，ima遇到了点小问题，请稍后再试"}`。旧版未知业务码落兜底 502，magpie 判 `fail:"other"` → 同模型指数重试 + 整账号 backoff 60s + 组内换下一个成员。现在 300104 映射为 **402 + `X-Magpie-Sign-In: kept` + 无 `Retry-After`**，消息明确指向领取每日福利/充值，免费知识库模型不受影响。

@@ -18,13 +18,19 @@
 import {
   ACTIVITY_TTL_MS,
   BASE,
+  BUSY_RETRY_MAX,
+  BUSY_RETRY_WAIT_MS,
   CATALOG_TTL_MS,
   CATALOG_FAIL_TTL_MS,
   CLIENT_VERSION,
+  COPILOT_DENIED_CODE,
+  COPILOT_ZERO_MSG,
   COPILOT_PREFIX,
   HOST,
   ICON,
   LEGACY_ALIASES,
+  MAX_CONCURRENCY,
+  MIN_SEND_INTERVAL_MS,
   PROVIDER,
   PROVIDER_NAME,
   REFRESH_LEAD_MS,
@@ -34,7 +40,7 @@ import {
   SESSION_ROTATE_TURNS,
   SESSION_TTL_MS,
 } from "./src/constants.mjs"
-import { ImaError, cookieFor, isAuthFailure } from "./src/http.mjs"
+import { ImaError, cookieFor, isAuthFailure, stripImaPrefix } from "./src/http.mjs"
 import {
   accountFromPaste,
   accountOf,
@@ -57,7 +63,7 @@ import {
 } from "./src/chat.mjs"
 import { buildCatalog, staticModels } from "./src/models.mjs"
 import { initSession, ask, readModels, refreshToken } from "./src/endpoints.mjs"
-import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCache, invalidateHistoryCache, readActivity, readHistory, summarizeCheckin, todayGrants } from "./src/activity.mjs"
+import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCache, invalidateHistoryCache, isClaimableSlot, readActivity, readBalance, readHistory, readRewardSlots, summarizeCheckin, todayGrants } from "./src/activity.mjs"
 import { invalidateUsageCache, readUsage } from "./src/usage.mjs"
 import { importLocalLogin } from "./src/login-local.mjs"
 import { startQrLogin } from "./src/login-qr.mjs"
@@ -81,8 +87,9 @@ const state = (globalThis[STATE_KEY] ??= {
   initiating: new Map(), // sessionKey → Promise<session_id>（并发首轮合并）
   claiming: new Map(), // `${accountKey}|${day}` → { at, ttl, result }
   pendingSaves: new Map(), // accountKey → { next, oldAccess, oldRefresh }
+  pacing: new Map(), // `${accountKey}|${robot}` → lastSendAt（最小发问间隔；串行性依赖宿主 maxConcurrency=1）
 })
-const { sessions, refreshing, catalogs, inflight, initiating, claiming, pendingSaves } = state
+const { sessions, refreshing, catalogs, inflight, initiating, claiming, pendingSaves, pacing } = state
 for (const entry of journalRead()) {
   if (entry?.key && entry?.next?.access) pendingSaves.set(String(entry.key), entry)
 }
@@ -106,6 +113,22 @@ const capMap = (map, max) => {
     if (oldest === undefined) break
     map.delete(oldest)
   }
+}
+
+const cancelledErr = () => Object.assign(new Error("ima: 请求已取消"), { name: "AbortError", cancelled: true })
+const delay = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(cancelledErr())
+    const t = setTimeout(() => { signal?.removeEventListener?.("abort", on); resolve() }, ms)
+    const on = () => { clearTimeout(t); reject(cancelledErr()) }
+    signal?.addEventListener?.("abort", on, { once: true })
+  })
+// 同账号+robot 最小发问间隔：免费模型上游安全并发=1；串行性由宿主 maxConcurrency=1 保证。
+const waitPacing = async (key, signal, interval = MIN_SEND_INTERVAL_MS) => {
+  const wait = interval - (Date.now() - (pacing.get(key) || 0))
+  if (wait > 0) await delay(wait, signal)
+  pacing.set(key, Date.now())
+  capMap(pacing, 128)
 }
 
 function putSession(key, entry) {
@@ -381,12 +404,13 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   const sendTurn = async (
     account,
     { model, question, conv, instructions, carried, contexts, signal },
-    { depth = 0, save = true } = {},
+    { depth = 0, save = true, busyTries = 0 } = {},
   ) => {
     const key = sessionKeyOf(account, model.robot, conv)
     let entry = getSession(key)
     if (entry && entry.turns >= SESSION_ROTATE_TURNS) entry = null
     const opening = [carried, contexts, instructions, question].filter(Boolean).join("\n\n")
+    await waitPacing(`${accountKeyOf(account)}|${model.robot}`, signal, numOption("minSendIntervalMs", MIN_SEND_INTERVAL_MS))
 
     try {
       let res
@@ -433,6 +457,12 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         sessions.delete(key)
         return await sendTurn(account, { model, question, conv, instructions, carried, contexts, signal }, { depth: depth + 1, save })
       }
+      // code3/429 瞬态限流：内部等几秒有界重试（免费不扣费；code3=未处理不计费），
+      // 吸收绝大多数限流，宿主账本干净；仍忙才 surfaced 429。
+      if (e.busy && busyTries < numOption("busyRetries", BUSY_RETRY_MAX)) {
+        await delay(numOption("busyRetryWaitMs", BUSY_RETRY_WAIT_MS), signal)
+        return await sendTurn(account, { model, question, conv, instructions, carried, contexts, signal }, { depth, save, busyTries: busyTries + 1 })
+      }
       throw e
     }
   }
@@ -478,6 +508,12 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     }
     if (!model) return errorResponse(404, `ima: 没有模型 ${String(chat?.model ?? "")}`)
 
+    // Copilot 余额闸门：余额 0 时不再白发上游 qa 撞 300104，直接终局 402（model 级）。
+    if (model.robot === ROBOT.COPILOT) {
+      const bal = await readBalance(account, { fetchImpl }).catch(() => null)
+      if (bal && Number(bal.total) <= 0) return errorResponse(402, COPILOT_ZERO_MSG, { signIn: "kept", code: COPILOT_DENIED_CODE })
+    }
+
     const { text, index } = lastUser(chat.messages)
     if (!text) return errorResponse(400, "ima: 这轮没有 user 消息")
 
@@ -514,11 +550,10 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         return errorResponse(401, `ima 登录被拒：${e.message}`, { signIn: "expired", code: e?.code || 41 })
       }
       if (e instanceof ImaError && e.busy) {
-        // 限流措辞必须同时命中宿主的 creditWords + brokeWords（battle-tested A3）：
-        // 纯 rate 文案落 failRate → 网关指数退避 again=1000/2000/4000…，单请求被
-        // 放大成 8 次上游重试、50–95s 挂死。带 credit/broke 词落 failCredit →
-        // 立即透传。措辞明说「没有欠费/余额不足」，agent 不会把瞬时限流误读成欠费。
-        return errorResponse(429, `ima: 请求过于频繁，触发限流（${e.message}）；账号没有欠费/余额不足问题，无需充值，稍等几秒再试`, {
+        // 纯 rate 文案（不含 credit/broke 词）：宿主 failRate 短 rest + 少量 again
+        // 自愈（上游 code3 仅 5–10s），而不是 failCredit 整账号 rest 30min。
+        // 内部 pacing+有界重试已吸收绝大多数 code3，surface 罕见。
+        return errorResponse(429, `ima: 请求过于频繁，触发限流（${stripImaPrefix(e.message)}）；稍等几秒重试即可`, {
           signIn: "kept",
           retryAfter: Number(e.retryAfter) || 5,
           code: e.code,
@@ -530,29 +565,22 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       if (e instanceof ImaError && e.copilotDenied) {
         // 300104 是 Copilot 通道的账号态终局拒绝（实测算力余额 0），不是网络抖动。
         // 映射 402 + kept：不重试、不写 expired、不带 Retry-After，避免整账号 backoff。
-        return errorResponse(
-          402,
-          "ima: Copilot 通道被拒绝（code 300104）：当前账号算力余额不足或 Copilot 权益未开通。请先在 ima 客户端领取每日福利/充值后重试；免费知识库模型仍可用。",
-          { signIn: "kept", code: e.code },
-        )
+        return errorResponse(402, COPILOT_ZERO_MSG, { signIn: "kept", code: e.code })
       }
       // 上游真实 HTTP 状态要透传，不能全塌成 502：429 让宿主换号/退避，
       // 403 不重试，404 只搁置该模型。
       const status = Number(e?.status) || 0
       if (status === 429) {
-        // 同 A3：含 credit+broke 词，网关判 failCredit 立即透传，不做指数重试。
-        return errorResponse(429, `ima: 上游限流，请求过于频繁（${e?.message ?? e}）；非欠费/余额不足，无需充值，稍等几秒再试`, { signIn: "kept", retryAfter: Number(e.retryAfter) || 5, code: e.code })
+        return errorResponse(429, `ima: 上游限流，请求过于频繁（${stripImaPrefix(e?.message ?? e)}）；稍等几秒重试即可`, { signIn: "kept", retryAfter: Number(e.retryAfter) || 5, code: e.code })
       }
       if (status === 402) {
         // 欠费/额度耗尽是终局状态，不应让宿主流式重试；只保留 kept，避免账号被误标。
-        return errorResponse(402, `ima: 上游欠费/额度不足（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
+        return errorResponse(402, `ima: 上游欠费/额度不足（${stripImaPrefix(e?.message ?? e)}）`, { signIn: "kept", code: e.code })
       }
-      if (status === 403) return errorResponse(403, `ima: 上游拒绝了这个请求（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
-      if (status === 404) return errorResponse(404, `ima: 上游没有这个资源（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
-      if (status >= 500) return errorResponse(status, `ima: 上游故障（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
-      const rawMsg = String(e?.message ?? e)
-      const msg = rawMsg.replace(/^ima:\s*/i, "")
-      return errorResponse(502, `ima: ${msg}`, { signIn: "kept", code: e?.code })
+      if (status === 403) return errorResponse(403, `ima: 上游拒绝了这个请求（${stripImaPrefix(e?.message ?? e)}）`, { signIn: "kept", code: e.code })
+      if (status === 404) return errorResponse(404, `ima: 上游没有这个资源（${stripImaPrefix(e?.message ?? e)}）`, { signIn: "kept", code: e.code })
+      if (status >= 500) return errorResponse(status, `ima: 上游故障（${stripImaPrefix(e?.message ?? e)}）`, { signIn: "kept", code: e.code })
+      return errorResponse(502, `ima: ${stripImaPrefix(e?.message ?? e)}`, { signIn: "kept", code: e?.code })
     }
   }
 
@@ -713,7 +741,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 2,
+      maxConcurrency: MAX_CONCURRENCY,
       refreshLead: REFRESH_LEAD_MS,
       // ima 每次续期都会轮换 refresh_token；告知宿主不要把登录态当成可复制的静态凭据。
       rotating: true,
@@ -757,6 +785,24 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           label: "回答空闲超时（毫秒）",
           description: "（默认 45000）流式回答里多久没有新内容就判定中断。只有真实内容算续期，心跳不算。",
           default: 45000,
+        },
+        {
+          key: "minSendIntervalMs",
+          label: "同账号最小发问间隔（毫秒）",
+          description: "（默认 1500）免费模型上游安全并发=1，串行连问也会撞 code3；用间隔闸吸收。设 0 关闭。",
+          default: 1500,
+        },
+        {
+          key: "busyRetries",
+          label: "限流内部重试次数",
+          description: "（默认 2）遇 code3/429 瞬态限流先内部等待重试，仍忙才报 429。设 0 关闭内部重试。",
+          default: 2,
+        },
+        {
+          key: "busyRetryWaitMs",
+          label: "限流内部重试等待（毫秒）",
+          description: "（默认 4000）上游 code3 约 5-10s 自愈；内部重试前的等待。",
+          default: 4000,
         },
       ],
 
@@ -846,6 +892,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
               ...usage,
               actions: [
                 { id: "open-imaclient", label: "打开 ima 客户端" },
+                { id: "open-claim", label: "一键领取（开官方页）" },
                 { id: "reimport-local", label: "重新导入本机登录" },
               ],
             }
@@ -932,17 +979,23 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           return summarizeCheckin({ grants, activity, claim, now: Date.now() })
         })()
 
-        if (result.actionRequired && input?.magpie?.checkinActionRequired === true) {
+        if (result.actionRequired) {
           const { actionRequired: _actionRequired, ...rest } = result
-          result = {
-            ...rest,
-            outcome: "action_required",
-            until: beijingMidnight(Date.now()) + 86_400_000,
-          }
+          const until = beijingMidnight(Date.now()) + 86_400_000
+          // 旧宿主把 action_required 读成 failed：flag 缺失时回 inactive（契约口径），
+          // 确定性 403 不该每 30s 重打非幂等写端点。
+          result = input?.magpie?.checkinActionRequired === true
+            ? { ...rest, outcome: "action_required", until }
+            : { ...rest, outcome: "inactive", until }
         }
 
-        // 失败不是终态：一次网络抖动不该把当天签到报废。失败只记 30 秒。
-        const ttl = result.outcome === "failed" ? CLAIM_FAIL_COOLDOWN_MS : CLAIM_COOLDOWN_MS
+        // 失败不是终态：一次网络抖动不该把当天签到报废。失败只记 30 秒；
+        // 确定性不可领（inactive/action_required）冷却到次日零点。
+        const ttl = result.outcome === "failed"
+          ? CLAIM_FAIL_COOLDOWN_MS
+          : (result.outcome === "inactive" || result.outcome === "action_required")
+            ? Math.max(CLAIM_FAIL_COOLDOWN_MS, beijingMidnight(Date.now()) + 86_400_000 - Date.now())
+            : CLAIM_COOLDOWN_MS
         claiming.set(key, { at: Date.now(), ttl, result })
         // 签到 memo 只保留今天+昨天：key 里的日期前缀过期即清，防一年 365×账号数。
         const keepDays = new Set([beijingDay(Date.now()), beijingDay(Date.now() - 86_400_000)])
@@ -956,6 +1009,22 @@ export const ImaPlugin = async (input = {}, options = {}) => {
 
       async action(_getAuth, _provider, { id } = {}) {
         if (id === "open-imaclient") return { url: HOST.startsWith("https://") ? HOST : "https://ima.qq.com" }
+        if (id === "open-claim") {
+          // 只读发现可领奖励位/活动，跳官方领取页；不伪造身份、不代领（服务端 403 闸门）。
+          try {
+            const account = accountOf(await _getAuth())
+            if (account?.access) {
+              const fresh = await ensureFresh(account).catch(() => account)
+              const slots = await readRewardSlots(fresh, { fetchImpl, force: true }).catch(() => [])
+              const url = slots.find((s) => isClaimableSlot(s) && s.jumpUrl)?.jumpUrl || ""
+              if (url) {
+                const parsed = new URL(url)
+                if (parsed.protocol === "https:" || parsed.protocol === "http:") return { url: parsed.href }
+              }
+            }
+          } catch {}
+          return { url: HOST.startsWith("https://") ? HOST : "https://ima.qq.com" }
+        }
         if (id === "reimport-local") {
           return {
             message: "请在 magpie 的 ima 登录页选择「用本机 ima.copilot 客户端」，或重新扫码登录。",

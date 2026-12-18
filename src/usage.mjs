@@ -9,11 +9,11 @@
 
 import { USAGE_FAIL_TTL_MS, USAGE_TTL_MS } from "./constants.mjs"
 import { beijingDay } from "./account.mjs"
-import { activityGrants, dailyGrants, isClaimed, readActivity, readBalance, readHistory, todayGrants } from "./activity.mjs"
+import { activityGrants, dailyGrants, isClaimed, isClaimableSlot, readActivity, readBalance, readHistory, readRewardSlots, todayGrants } from "./activity.mjs"
 import { accountCacheKey, accountIdentity } from "./identity.mjs"
 
 // 跨热重载共享：插件重载会重新 import 本文件，但同一账号的额度仍在缓存里；
-// inflight 把「四个面板同时问」合并成一份上游请求（3 个端点 = 3 次，不是 12 次）。
+// inflight 把「四个面板同时问」合并成一份上游请求（4 个端点 = 4 次，不是 16 次）。
 const STATE_KEY = Symbol.for("magpie:ima:usage-state")
 const state = (globalThis[STATE_KEY] ??= {
   cache: new Map(), // uid -> { at, day, failed, value }
@@ -73,14 +73,15 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
     let value
     let failed = false
   try {
-    // 三个请求互不依赖，并发发出：串行是 3 次往返，并发是 1 次。
-    const [balance, activity, history] = await Promise.all([
+    // 四个请求互不依赖，并发发出：串行是 4 次往返，并发是 1 次。
+    const [balance, activity, history, slots] = await Promise.all([
       readBalance(account, { fetchImpl: doFetch, force }),
       readActivity(account, { now, fetchImpl: doFetch, force }).catch(() => null),
       readHistory(account, { fetchImpl: doFetch, force }).then(
         (rows) => ({ ok: true, rows }),
         (error) => ({ ok: false, error }),
       ),
+      readRewardSlots(account, { fetchImpl: doFetch, now, force }).catch(() => []),
     ])
     let grants = []
     try {
@@ -98,8 +99,16 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
       const credit = daily.reduce((n, g) => n + g.amount, 0)
       const at = new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" })
       windows.push(aside("每日福利", `今日已到账 +${fmt(credit)} 算力（${at}）`))
+    } else if (activity?.ok && activity.today && !isClaimed(activity.today) && (activity.today.status === 3 || /签到|待领|可领|去领/.test(activity.today.button))) {
+      // 福利不是上午自动发放：需官方客户端点「签到」（第三方代领被 403 拒）。
+      windows.push(aside("每日福利", `今日可领 ${activity.today.rewardText || "+" + fmt(activity.today.reward) + " 算力"}，需在官方 ima 客户端点「签到」领取（第三方代领被服务端 403 拒绝）；领取后插件流水复核`))
     } else {
-      windows.push(aside("每日福利", "今日尚未到账（ima 一般在上午发放）"))
+      windows.push(aside("每日福利", "今日尚未到账"))
+    }
+
+    const claimableSlots = (slots || []).filter((s) => isClaimableSlot(s, now))
+    if (claimableSlots.length) {
+      windows.push(aside("可领奖励", claimableSlots.map((s) => s.title).filter(Boolean).slice(0, 2).join(" / ") || "有可领活动奖励"))
     }
 
     if (balance.activity > 0) windows.push(aside("活动算力", `${fmt(balance.activity)} 算力（活动赠送）`))

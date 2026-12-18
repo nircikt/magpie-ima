@@ -214,7 +214,7 @@ test("额度卡片：总额 + 每日福利 + 活动算力，全部 aside", async
 test("新版宿主 cardActions：额度卡暴露可执行动作", async () => {
   const plugin = await ImaPlugin({ magpie: { option: () => undefined, cardActions: true } })
   const usage = await plugin.auth.usage(async () => record("u-actions"))
-  assert.deepEqual(usage.actions.map((a) => a.id), ["open-imaclient", "reimport-local"])
+  assert.deepEqual(usage.actions.map((a) => a.id), ["open-imaclient", "open-claim", "reimport-local"])
   const open = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "open-imaclient" })
   assert.match(open.url, /^https:/)
   const reimport = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "reimport-local" })
@@ -273,11 +273,11 @@ test("签到：流水已到账 → done，credit 取流水金额", async () => {
   mock.state.grants = []
 })
 
-test("签到：服务端 403 → failed，消息里给出去客户端点的办法", async () => {
+test("签到：服务端 403 → inactive（旧宿主不认 action_required），消息里给出去客户端点的办法", async () => {
   mock.state.checkin = "refused"
   const { plugin } = await pluginWith()
   const r = await plugin.auth.checkin(async () => record("u-ci3"), { id: "ima" })
-  assert.equal(r.outcome, "failed")
+  assert.equal(r.outcome, "inactive")
   assert.match(r.message, /客户端/)
   mock.state.checkin = "ok"
 })

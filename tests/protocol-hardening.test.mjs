@@ -128,7 +128,7 @@ test("refresh journal 可持久化并删除已轮换凭据", () => {
 })
 
 test("历史单条最多 2000 字，当前问题不进入旧历史", () => {
-  const huge = "x".repeat(2500)
+  const huge = "HEAD" + "x".repeat(2500) + "TAIL"
   const carried = transcript([
     { role: "user", content: huge },
     { role: "assistant", content: "收到" },
@@ -136,7 +136,10 @@ test("历史单条最多 2000 字，当前问题不进入旧历史", () => {
   ], 2)
   assert.ok(carried.includes("收到"))
   assert.ok(!carried.includes("当前问题"))
-  assert.ok(carried.length < 2300)
+  assert.ok(carried.includes("HEAD"), "长历史头部要保留")
+  assert.ok(carried.includes("TAIL"), "长历史尾部结论要保留")
+  assert.match(carried, /中段省略/)
+  assert.ok(carried.length < 2400)
 })
 
 test("签到 code 0 但字段不认识时只发一次写请求，不换 body 重放", async () => {

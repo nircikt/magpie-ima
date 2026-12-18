@@ -38,7 +38,7 @@ test("P2 契约：icon 与 maxConcurrency 是宿主能接受的形状", () => {
   assert.match(icon, /^(https:\/\/|data:image\/)/i, "icon 只能是 https 图或 data:image")
   assert.ok(icon.length <= 3 << 19, "icon 不能超过宿主上限")
   const mc = pkg.magpie?.maxConcurrency
-  assert.ok(Number.isInteger(mc) && mc > 0, `maxConcurrency 必须是正整数，现在是 ${mc}`)
+  assert.equal(mc, 1, "免费模型上游安全并发=1，package 与 auth 必须同步为 1")
 })
 
 test("P3 契约：provider 不注册任何 tool 钩子或工具子入口", () => {
@@ -58,6 +58,7 @@ test("P3 契约：provider 不注册任何 tool 钩子或工具子入口", () =>
 test("P3 契约：运行时插件对象没有 tool 钩子，refresh 标记为 rotating", async () => {
   const plugin = await ImaPlugin({})
   assert.equal(plugin.tool, undefined)
+  assert.equal(plugin.auth.maxConcurrency, 1, "运行时 auth.maxConcurrency 必须与 package 一致")
   assert.equal(plugin.auth?.rotating, true)
 })
 

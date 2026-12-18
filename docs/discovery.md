@@ -20,6 +20,8 @@
 | 额度 | `get_balance`、`get_history`、`get_activity_info` | verified |
 | 登录 | 微信扫码、本机客户端导入、粘贴 cookie/JSON | verified |
 | 续期 | `/auth_login/refresh`，refresh token 轮换 | verified |
+| 奖励位发现 | `activity_tab/query_res_slots`（及 `_nl`），只读 `slot_data` | verified |
+| 静态兜底目录 | 与 live 免费 8 模型同步：hy4-flash/hy4/deepseek-v4.1-flash/glm-5.3-flash 及 Think；legacy hy3/hy4-preview 走别名 | verified |
 
 ## 候选与边界
 
@@ -32,6 +34,8 @@
 | OpenAI Responses / Anthropic Messages / Gemini | unsupported：ima 不是这些协议 | 只由 `assistant/qa` 适配层翻译 |
 | WebSocket / AG-UI / 私有 RPC | candidate：未见公开入口 | 若后续抓包发现，另建协议适配器 |
 | 原生 tools / function calling | unsupported：问答仅收单字符串 | `toolcall:false`，不伪造文本工具桥 |
+| 会话历史读取 | candidate：`session_logic/get_session` 路由存在，需有效 session_id 验形状 | 当前仍由客户端拼历史，不默认启用 |
+| 奖励自动领取 | blocked：`check_in` / `complete_activity` 等写端点对第三方客户端 403 或未验证 | 只读发现 + 一键开官方领取页，不代领 |
 
 ## 升级后的复验
 

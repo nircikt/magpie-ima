@@ -1,6 +1,6 @@
 {
   "name": "magpie-ima",
-  "version": "1.0.20",
+  "version": "1.0.21",
   "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。",
   "type": "module",
   "main": "index.mjs",
@@ -46,7 +46,7 @@
       "zh": "ima（腾讯 ima.copilot）：扫码登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。"
     },
     "icon": "https://ima.qq.com/favicon.ico",
-    "maxConcurrency": 2,
+    "maxConcurrency": 1,
     "options": {
       "qrPort": {
         "type": "string",
@@ -72,6 +72,21 @@
         "type": "boolean",
         "title": "签到时尝试自动领取每日福利",
         "default": true
+      },
+      "minSendIntervalMs": {
+        "type": "number",
+        "title": "同账号最小发问间隔毫秒（默认 1500，设 0 关闭）",
+        "default": 1500
+      },
+      "busyRetries": {
+        "type": "number",
+        "title": "限流内部重试次数（默认 2，设 0 关闭）",
+        "default": 2
+      },
+      "busyRetryWaitMs": {
+        "type": "number",
+        "title": "限流内部重试等待毫秒（默认 4000）",
+        "default": 4000
       }
     }
   }
