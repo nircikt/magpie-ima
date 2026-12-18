@@ -1,6 +1,6 @@
 // tests/regression10.test.mjs -- 1.0.21 locks: pacing/retry, reward discovery,
 // context splitting, history budget, static catalog, wire collision, headers,
-// watchdog alive events, and 600001 busy/auth split. ASCII-only by convention.
+// watchdog alive events, and 600001 busy/auth split.
 
 import assert from "node:assert/strict"
 import { test, after } from "node:test"
@@ -251,16 +251,24 @@ const hangStream = (chunks) => {
 }
 
 test("watchdog: QA_START resets only the pre-content window, not full idle after content", async () => {
-  const t0 = Date.now()
-  await assert.rejects(readImaStream(hangStream(["event: QA_START\ndata: {}\n\n"]), () => {}, { idleMs: 120 }), /空闲|中断/)
-  assert.ok(Date.now() - t0 < 1000)
+  // readImaStream unrefs its idle timer so production does not hold the process.
+  // Node 22's test runner drains the event loop without a ref'd handle, so keep
+  // one alive while waiting for the watchdog rejection.
+  const keepAlive = setInterval(() => {}, 20)
+  try {
+    const t0 = Date.now()
+    await assert.rejects(readImaStream(hangStream(["event: QA_START\ndata: {}\n\n"]), () => {}, { idleMs: 120 }), /空闲|中断/)
+    assert.ok(Date.now() - t0 < 1000)
 
-  const t1 = Date.now()
-  await assert.rejects(
-    readImaStream(hangStream(["event: MESSAGE\ndata: {\"Text\":\"hi\"}\n\n", "event: QA_START\ndata: {}\n\n"]), () => {}, { idleMs: 300 }),
-    /空闲|中断/,
-  )
-  assert.ok(Date.now() - t1 >= 250)
+    const t1 = Date.now()
+    await assert.rejects(
+      readImaStream(hangStream(["event: MESSAGE\ndata: {\"Text\":\"hi\"}\n\n", "event: QA_START\ndata: {}\n\n"]), () => {}, { idleMs: 300 }),
+      /空闲|中断/,
+    )
+    assert.ok(Date.now() - t1 >= 250)
+  } finally {
+    clearInterval(keepAlive)
+  }
 })
 
 test("600001: busy wording is transient for both ImaError and plain coded errors", () => {

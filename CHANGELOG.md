@@ -10,6 +10,7 @@
 - **目录/请求头**：静态兜底同步 live 免费 8 模型（hy4-flash/hy4/deepseek-v4.1-flash/glm-5.3-flash 及 think），legacy hy3/hy4-preview 走别名；byWire 同 wire 冲突免费 KB 优先；`headersFor` 消费 accept/clientType。
 - **签到**：旧宿主不认 `action_required` 时，确定性 403 回 `inactive` 并冷却到次日零点，不再每 30s 重打非幂等写端点。
 - **回归 163 → 178**：新增 `tests/regression10.test.mjs` 15 条（pacing/重试/奖励位/open-claim/混合上下文/预算/静态目录/byWire/headers/看门狗/600001），并更新 package-contract/auth-classify/protocol-hardening/regression3/4/8/9。`node --test tests/*.test.mjs` 178/178，`node scripts/check.mjs` 全过。
+- **CI parity**: the watchdog regression keeps a ref'd interval alive so Node 22 does not drain the event loop before the production unref'd idle timer rejects.
 
 ## 1.0.20 — 2026-12-18
 
