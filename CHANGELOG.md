@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 1.0.20 — 2026-12-18
+
+- **修复 Copilot 300104 被塌成可重试 502**：实测算力余额为 0 / Copilot 权益未开通时，`robot_type=15` 的 `init_session`/`qa` 回 `200 + {code:300104,msg:"很抱歉，ima遇到了点小问题，请稍后再试"}`。旧版未知业务码落兜底 502，magpie 判 `fail:"other"` → 同模型指数重试 + 整账号 backoff 60s + 组内换下一个成员。现在 300104 映射为 **402 + `X-Magpie-Sign-In: kept` + 无 `Retry-After`**，消息明确指向领取每日福利/充值，免费知识库模型不受影响。
+- **错误消息去双前缀**：`envelope()` 已带 `ima:` 前缀，兜底 502 不再二次拼接 `ima: ima:`；未知业务码兜底同时透传 `code`。
+- **空错误消息兜底**：SSE `COMPLETED`/`success:false`/`error.message:""` 不再产生「触发限流（）」空括号，回退 `describeCode(code)`。
+- **回归 155 → 163**：新增 `tests/regression9.test.mjs` 8 条（300104 终局分类、init/qa/SSE 首帧/流中途/聚合同口径、不重放、空消息、未知码单前缀）。`node --test tests/*.test.mjs` 163/163，`node scripts/check.mjs` 26/26。
+
 ## 1.0.19 — 2026-12-18
 
 - **修复 wire-id 回归**：目录缓存现在同时保存 `index` 和 `byWire`，宿主用 `api.id`（如 `official_paid_hy3`、`official_1003`）发请求时不再 404。

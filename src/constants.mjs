@@ -57,11 +57,13 @@ export const API_UA = "okhttp/4.12.0"
 export const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
 
-/** 业务码。41/600001 = 登录问题；5/51 = 会话问题；3 = 限流忙；1411 = 模型不可用。 */
+/** 业务码。41/600001 = 登录问题；5/51 = 会话问题；3 = 限流忙；1411 = 模型不可用；300104 = Copilot 通道拒绝。 */
 export const AUTH_CODES = new Set([41, 600001])
 export const SESSION_CODES = new Set([5, 51])
 export const BUSY_CODE = 3
 export const NOT_ALLOWED_CODE = 1411
+/** 实测：算力余额为 0 / Copilot 权益未开通时，robot_type=15 的 init_session/qa 回 200 + 300104。 */
+export const COPILOT_DENIED_CODE = 300104
 
 /** 服务端实测：GetHistoryReq.PageSize 上限 20，超过直接报错（code 51）。 */
 export const HISTORY_MAX_PAGE_SIZE = 20

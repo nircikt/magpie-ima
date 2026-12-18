@@ -527,6 +527,15 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       if (e instanceof ImaError && e.notAllowed) {
         return errorResponse(404, `ima: 这个账号不能用这个模型（${e.message}）`, { signIn: "kept", code: e.code })
       }
+      if (e instanceof ImaError && e.copilotDenied) {
+        // 300104 是 Copilot 通道的账号态终局拒绝（实测算力余额 0），不是网络抖动。
+        // 映射 402 + kept：不重试、不写 expired、不带 Retry-After，避免整账号 backoff。
+        return errorResponse(
+          402,
+          "ima: Copilot 通道被拒绝（code 300104）：当前账号算力余额不足或 Copilot 权益未开通。请先在 ima 客户端领取每日福利/充值后重试；免费知识库模型仍可用。",
+          { signIn: "kept", code: e.code },
+        )
+      }
       // 上游真实 HTTP 状态要透传，不能全塌成 502：429 让宿主换号/退避，
       // 403 不重试，404 只搁置该模型。
       const status = Number(e?.status) || 0
@@ -541,7 +550,9 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       if (status === 403) return errorResponse(403, `ima: 上游拒绝了这个请求（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
       if (status === 404) return errorResponse(404, `ima: 上游没有这个资源（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
       if (status >= 500) return errorResponse(status, `ima: 上游故障（${e?.message ?? e}）`, { signIn: "kept", code: e.code })
-      return errorResponse(502, `ima: ${e?.message ?? e}`, { signIn: "kept" })
+      const rawMsg = String(e?.message ?? e)
+      const msg = rawMsg.replace(/^ima:\s*/i, "")
+      return errorResponse(502, `ima: ${msg}`, { signIn: "kept", code: e?.code })
     }
   }
 

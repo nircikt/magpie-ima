@@ -14,6 +14,7 @@ import {
   BUSY_CODE,
   CLIENT_TYPE,
   CLIENT_VERSION,
+  COPILOT_DENIED_CODE,
   HOST,
   NOT_ALLOWED_CODE,
   SESSION_CODES,
@@ -127,6 +128,8 @@ export class ImaError extends Error {
     // HTTP 429 是网关/边缘限流，不一定是 ima 的业务码 3；两者都要走 429 分支。
     this.busy = this.code === BUSY_CODE || this.status === 429
     this.notAllowed = this.code === NOT_ALLOWED_CODE
+    /** Copilot 算力/权益拒绝：终局账号态，不该被当成可重试 502 反复撞上游。 */
+    this.copilotDenied = this.code === COPILOT_DENIED_CODE
     /** HTTP 403 且路由存在：服务端按客户端身份拒绝，重试没用。 */
     this.refused = this.status === 403
     /** 网络层没通（代理死了 / DNS / 超时）：重试可能好，和「登录失效」是两件事。 */

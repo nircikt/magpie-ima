@@ -11,6 +11,7 @@
 // ima 不返回 token 用量，所以 usage 一律写 0 —— 绝不按字符数编。
 
 import { randomBytes } from "node:crypto"
+import { COPILOT_DENIED_CODE } from "./constants.mjs"
 import { ImaError, numericLike } from "./http.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
@@ -176,7 +177,8 @@ export function eventError(name, raw, pre) {
   const code = parsedCode ?? 0
   const msg = String(doc.Msg || doc.msg || data?.Msg || data?.msg || "")
   if (doc.success === false || (isObject(doc.error) && !msg)) {
-    return new ImaError(msg || String(doc.error?.message ?? doc.error ?? "ima 返回业务失败"), { code })
+    const errText = typeof doc.error?.message === "string" ? doc.error.message.trim() : ""
+    return new ImaError(msg || errText || describeCode(code), { code })
   }
   // FAILED / INNER_EXCEPTION / ERROR 是明确失败事件：即使没带 Code
   // （或 Code 写成 0）也不能当成功，否则空回答会被 finish 成 stop。
@@ -191,6 +193,7 @@ export function eventError(name, raw, pre) {
 export function describeCode(code) {
   if (code === 3) return "ima 暂时没有回答（code 3，通常是短时间连问太多被限流，等几秒再试）"
   if (code === 1411) return "这个账号不能用这个模型（code 1411）"
+  if (code === COPILOT_DENIED_CODE) return "ima Copilot 通道被拒绝（code 300104，常见于算力余额为 0 或权益未开通）"
   if (code === 41) return "ima 登录过期（code 41）"
   if (code === 600001) return "ima 拒绝了这次请求（code 600001）"
   if (code === 5 || code === 51) return `ima 会话已失效（code ${code}）`
@@ -371,7 +374,13 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
           // 错误已判定：先掐上游 reader，别陪跑到上游自然结束（付费模型还在扣算力）。
           try { stop.fn?.() } catch {}
           const code = Number(err?.code ?? 0) || 0
-          const hint = err?.auth ? "（登录已失效，请重新登录）" : err?.busy ? "（请求过于频繁，触发限流；非欠费/余额不足，无需充值，稍等几秒）" : ""
+          const hint = err?.auth
+            ? "（登录已失效，请重新登录）"
+            : err?.busy
+              ? "（请求过于频繁，触发限流；非欠费/余额不足，无需充值，稍等几秒）"
+              : err?.copilotDenied
+                ? "（Copilot 算力/权益不足，请先领取每日福利或充值；免费知识库模型仍可用）"
+                : ""
           frame({
             error: {
               message: `${String(err?.message ?? err)}${hint}`,
