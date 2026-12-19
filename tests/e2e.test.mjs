@@ -215,11 +215,26 @@ test("额度卡片：总额 + 每日福利 + 活动算力，全部 aside", async
 test("新版宿主 cardActions：额度卡暴露可执行动作", async () => {
   const plugin = await ImaPlugin({ magpie: { option: () => undefined, cardActions: true } })
   const usage = await plugin.auth.usage(async () => record("u-actions"))
-  assert.deepEqual(usage.actions.map((a) => a.id), ["open-imaclient", "open-claim", "reimport-local"])
+  assert.deepEqual(usage.actions.map((a) => a.id), ["claim-now", "open-imaclient", "open-claim", "reimport-local"])
+  assert.equal(usage.actions.length, 4, "宿主只显示前 4 个动作")
   const open = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "open-imaclient" })
   assert.match(open.url, /^https:/)
   const reimport = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "reimport-local" })
   assert.match(reimport.message, /本机|扫码/)
+})
+
+test("卡片立即签到：真实领取 +50 → 文案到账；再次点按 code 1002 → 今日已签到", async () => {
+  mock.state.grants = []
+  mock.state.checkin = "ok"
+  const plugin = await ImaPlugin({ magpie: { option: () => undefined, cardActions: true } })
+  const auth = async () => record("u-claim-now")
+  const first = await plugin.auth.action(auth, { id: "ima" }, { id: "claim-now" })
+  assert.match(first.message, /签到成功，\+50 算力/)
+  mock.state.checkin = "already1002"
+  const second = await plugin.auth.action(auth, { id: "ima" }, { id: "claim-now" })
+  assert.match(second.message, /今日已签到/)
+  assert.doesNotMatch(second.message, /失败|未完成/)
+  mock.state.checkin = "ok"
 })
 
 test("usage 支持取消与 asked 强制刷新", async () => {
@@ -274,24 +289,27 @@ test("签到：流水已到账 → done，credit 取流水金额", async () => {
   mock.state.grants = []
 })
 
-test("签到：服务端 403 → inactive（旧宿主不认 action_required），消息里给出去客户端点的办法", async () => {
-  mock.state.checkin = "refused"
-  const { plugin } = await pluginWith()
-  const r = await plugin.auth.checkin(async () => record("u-ci3"), { id: "ima" })
-  assert.equal(r.outcome, "inactive")
-  assert.match(r.message, /客户端/)
-  mock.state.checkin = "ok"
-})
-
-test("签到：新版宿主支持 action_required 时，403 不再当成每日失败", async () => {
+test("签到：403 指纹拒绝 → failed，不返回 action_required/inactive，不锁到次日", async () => {
   mock.state.checkin = "refused"
   const plugin = await ImaPlugin({
     magpie: { option: () => undefined, checkinActionRequired: true },
   })
   const r = await plugin.auth.checkin(async () => record("u-ci-action"), { id: "ima" })
-  assert.equal(r.outcome, "action_required")
-  assert.ok(r.until > Date.now())
-  assert.match(r.message, /客户端/)
+  assert.equal(r.outcome, "failed")
+  assert.equal(r.refused, true)
+  assert.equal(r.until, undefined)
+  assert.match(r.message, /指纹|重新扫码/)
+  assert.doesNotMatch(r.message, /只允许官方|只放官方/)
+  mock.state.checkin = "ok"
+})
+
+test("签到：上游 code 1002 已签到 → done，不报失败", async () => {
+  mock.state.grants = []
+  mock.state.checkin = "already1002"
+  const { plugin } = await pluginWith()
+  const r = await plugin.auth.checkin(async () => record("u-ci1002"), { id: "ima" })
+  assert.equal(r.outcome, "done")
+  assert.match(r.message, /已签到/)
   mock.state.checkin = "ok"
 })
 

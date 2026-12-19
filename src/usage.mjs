@@ -100,8 +100,8 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
       const at = new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" })
       windows.push(aside("每日福利", `今日已到账 +${fmt(credit)} 算力（${at}）`))
     } else if (activity?.ok && activity.today && !isClaimed(activity.today) && (activity.today.status === 3 || /签到|待领|可领|去领/.test(activity.today.button))) {
-      // 福利不是上午自动发放：需官方客户端点「签到」（第三方代领被 403 拒）。
-      windows.push(aside("每日福利", `今日可领 ${activity.today.rewardText || "+" + fmt(activity.today.reward) + " 算力"}，需在官方 ima 客户端点「签到」领取（第三方代领被服务端 403 拒绝）；领取后插件流水复核`))
+      // 2026-12-19 实测 {type:1} 直接领取成功；可领时等宿主/卡片动作领取。
+      windows.push(aside("每日福利", `今日可领 ${activity.today.rewardText || "+" + fmt(activity.today.reward) + " 算力"}，可点卡片「立即签到」或在宿主签到；领取后插件流水复核`))
     } else {
       windows.push(aside("每日福利", "今日尚未到账"))
     }

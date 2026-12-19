@@ -45,7 +45,6 @@ import {
   accountFromPaste,
   accountOf,
   beijingDay,
-  beijingMidnight,
   recordOf,
   saveSeed,
   stale,
@@ -74,6 +73,13 @@ import { journalDelete, journalPut, journalRead } from "./src/refresh-journal.mj
 const AUTH_SKEW_MS = 10 * 60_000
 const CLAIM_COOLDOWN_MS = 30 * 60_000
 const CLAIM_FAIL_COOLDOWN_MS = 30_000
+// 指纹/登录态不匹配的 403 不会在 30 秒内自愈；给 30 分钟本地冷却避免宿主
+// 反复打非幂等写端点，但绝不把当天锁到次日。重新登录后 usage/卡片动作会
+// 清除这份 memo。
+const CLAIM_REFUSED_COOLDOWN_MS = 30 * 60_000
+// 跨热重载的 globalThis 缓存必须按签到判据版本失效。1.0.23 及以前把 403
+// 记成 action_required 并挂到次日零点，热重载后旧 memo 仍会毒化新版本。
+const CLAIM_POLICY_VERSION = "1.0.24-fingerprint"
 
 // ─── 进程内状态 ──────────────────────────────────────────────────────────────
 // 宿主热重载插件时会重新 import 本文件；把状态挂在 globalThis，重载后目录/会话/
@@ -89,6 +95,10 @@ const state = (globalThis[STATE_KEY] ??= {
   pendingSaves: new Map(), // accountKey → { next, oldAccess, oldRefresh }
   pacing: new Map(), // `${accountKey}|${robot}` → lastSendAt（最小发问间隔；串行性依赖宿主 maxConcurrency=1）
 })
+if (state.claimPolicyVersion !== CLAIM_POLICY_VERSION) {
+  state.claiming?.clear?.()
+  state.claimPolicyVersion = CLAIM_POLICY_VERSION
+}
 const { sessions, refreshing, catalogs, inflight, initiating, claiming, pendingSaves, pacing } = state
 for (const entry of journalRead()) {
   if (entry?.key && entry?.next?.access) pendingSaves.set(String(entry.key), entry)
@@ -898,8 +908,9 @@ export const ImaPlugin = async (input = {}, options = {}) => {
             return {
               ...usage,
               actions: [
+                { id: "claim-now", label: "立即签到（直接领取）" },
                 { id: "open-imaclient", label: "打开 ima 客户端" },
-                { id: "open-claim", label: "一键领取（开官方页）" },
+                { id: "open-claim", label: "打开福利页" },
                 { id: "reimport-local", label: "重新导入本机登录" },
               ],
             }
@@ -986,23 +997,11 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           return summarizeCheckin({ grants, activity, claim, now: Date.now() })
         })()
 
-        if (result.actionRequired) {
-          const { actionRequired: _actionRequired, ...rest } = result
-          const until = beijingMidnight(Date.now()) + 86_400_000
-          // 旧宿主把 action_required 读成 failed：flag 缺失时回 inactive（契约口径），
-          // 确定性 403 不该每 30s 重打非幂等写端点。
-          result = input?.magpie?.checkinActionRequired === true
-            ? { ...rest, outcome: "action_required", until }
-            : { ...rest, outcome: "inactive", until }
-        }
-
-        // 失败不是终态：一次网络抖动不该把当天签到报废。失败只记 30 秒；
-        // 确定性不可领（inactive/action_required）冷却到次日零点。
+        // 失败不是终态：网络/未知错误只记 30 秒；403 指纹拒绝记 30 分钟，
+        // 不写 until、不返回 action_required/inactive，更不能把当天锁到次日。
         const ttl = result.outcome === "failed"
-          ? CLAIM_FAIL_COOLDOWN_MS
-          : (result.outcome === "inactive" || result.outcome === "action_required")
-            ? Math.max(CLAIM_FAIL_COOLDOWN_MS, beijingMidnight(Date.now()) + 86_400_000 - Date.now())
-            : CLAIM_COOLDOWN_MS
+          ? (result.refused ? CLAIM_REFUSED_COOLDOWN_MS : CLAIM_FAIL_COOLDOWN_MS)
+          : CLAIM_COOLDOWN_MS
         claiming.set(key, { at: Date.now(), ttl, result })
         // 签到 memo 只保留今天+昨天：key 里的日期前缀过期即清，防一年 365×账号数。
         const keepDays = new Set([beijingDay(Date.now()), beijingDay(Date.now() - 86_400_000)])
@@ -1016,8 +1015,43 @@ export const ImaPlugin = async (input = {}, options = {}) => {
 
       async action(_getAuth, _provider, { id } = {}) {
         if (id === "open-imaclient") return { url: HOST.startsWith("https://") ? HOST : "https://ima.qq.com" }
+        if (id === "claim-now") {
+          // 用户手点的立即签到：与宿主定时 checkin 共用 claimDaily，不另造
+          // 请求形状。成功后清掉进程内签到 memo，下一次宿主 checkin 会从
+          // 流水读到实证并回 done。
+          let account
+          try {
+            account = accountOf(await _getAuth())
+            if (!account?.access) return { message: "ima 尚未登录，无法签到。" }
+            account = await ensureFresh(account)
+          } catch (e) {
+            return { message: `ima 签到前读取/续期登录态失败：${String(e?.message ?? e).slice(0, 140)}` }
+          }
+          try {
+            const claim = await claimDaily(account, { fetchImpl })
+            const memoKey = `${accountKeyOf(account)}|${beijingDay()}`
+            if (claim.ok) {
+              claiming.delete(memoKey)
+              invalidateUsageCache(account)
+              invalidateActivityCache(account)
+              invalidateBalanceCache(account)
+              invalidateHistoryCache(account)
+              return { message: Number(claim.credit) > 0 ? `签到成功，+${claim.credit} 算力` : "签到成功" }
+            }
+            if (claim.already) {
+              claiming.delete(memoKey)
+              return { message: "今日已签到，无需重复领取。" }
+            }
+            if (claim.refused) {
+              return { message: "签到被拒绝（HTTP 403：客户端指纹缺失或不匹配）。请在 magpie 的 ima 登录页重新扫码，或粘贴官方客户端请求里的完整 x-ima-cookie 后重试。" }
+            }
+            return { message: `签到未完成：${String(claim.message ?? "上游未确认到账").slice(0, 160)}` }
+          } catch (e) {
+            return { message: `签到失败：${String(e?.message ?? e).slice(0, 160)}` }
+          }
+        }
         if (id === "open-claim") {
-          // 只读发现可领奖励位/活动，跳官方领取页；不伪造身份、不代领（服务端 403 闸门）。
+          // 只读发现可领奖励位/活动，跳官方福利页；不在这里写奖励位。
           try {
             const account = accountOf(await _getAuth())
             if (account?.access) {

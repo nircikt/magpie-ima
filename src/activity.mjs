@@ -11,8 +11,11 @@
 //   活动日历说已领 / 已过期 → done / ineligible
 //   什么都读不到            → failed（可重试）
 //
-// ⚠ SDK 拒绝第三方领取时服务端回 HTTP 403（路由存在但不许外部客户端），
-//   这种情况下重试与换 body 都没用，如实说明并把「去客户端点一下」写进消息。
+// ⚠ check_in 的 HTTP 403 是客户端身份/指纹校验失败（例如 IMA-Q36、IMA-IUA
+//   缺失或与登录态不匹配），不是「服务端只允许官方客户端」。2026-12-19 用
+//   本插件 1.0.23 的 {type:1} 与宿主有效登录态实测直接领取成功 +50 算力；
+//   同一账号去掉 Q36 或换成不匹配的 IUA 才回 403。403 不重放写请求，但也不
+//   能把当天锁死到次日，应提示重新登录修正指纹后重试。
 
 import { ACTIVITY_FAIL_TTL_MS, ACTIVITY_TTL_MS, HISTORY_MAX_PAGE_SIZE } from "./constants.mjs"
 import { ImaError, numericLike, postJson } from "./http.mjs"
@@ -312,7 +315,11 @@ export const activityGrants = (grants) => grants.filter((g) => /活动|任务|�
  *   1=Daily，2=WeeklyBonus。
  * 返回字段是 camelCase 的 rewardReceived / rewardTotal。旧实现拼的
  * reward_type / {} / {day} 都不是这个接口的形状，只会白撞写端点。
- * 服务端若仍回 HTTP 403，说明它只放官方客户端，不再换 body 重放。
+ * 2026-12-19 实测成功响应：
+ *   {"banner":"…","code":0,"msg":"ok","reward_received":50,"reward_total":50,"type":1}
+ * 已领取后再次调用回 HTTP 200 + {"code":1002,"msg":"today already checked in"}；
+ * 这个业务码是幂等的「已领取」，不是失败。HTTP 403 则是登录指纹缺失/不匹配
+ * （去掉 IMA-Q36 或把旧账号 IUA 换新都会 403），不能归因成官方客户端独占。
  */
 export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) {
   const bodies = [{ type: 1 }]
@@ -359,12 +366,37 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
     } catch (e) {
       tried.push({ body, code: e?.code ?? 0, status: e?.status ?? 0, message: String(e?.message ?? e) })
       if (e instanceof ImaError && (e.auth || e.busy)) throw e
+      // 上游把重复领取放在非零业务码里：HTTP 200 + code 1002
+      // "today already checked in"。它不是失败，也不是新的领取；按 already
+      // 收敛成 done，避免宿主把已到账的一天报成 failed 再反复重试。
+      const failureText = String(e?.message ?? "")
+      const failureWords = /失败|未成功|无法|不能/.test(failureText)
+      const alreadyText =
+        /today already checked in|already checked in|今日已签|今日已领|重复签到/i.test(failureText) ||
+        /已领取/.test(failureText)
+      if (e?.code === 1002 || (!failureWords && alreadyText)) {
+        return {
+          ok: false,
+          already: true,
+          code: e?.code ?? 1002,
+          message: "today already checked in",
+          body,
+          tried,
+        }
+      }
       // 网络/超时/取消不重放：check_in 不是幂等端点，重放会变成多次领取。
       if (e?.network || e?.timeout || e?.cancelled || e?.retryable) {
         return { ok: false, network: !!e?.network, message: String(e?.message ?? e), tried }
       }
       if (e?.refused) {
-        return { ok: false, refused: true, tried, message: String(e?.message ?? e) }
+        return {
+          ok: false,
+          refused: true,
+          code: e?.code ?? 403,
+          status: e?.status ?? 403,
+          tried,
+          message: "ima 拒绝了签到请求（HTTP 403：客户端指纹缺失或不匹配）",
+        }
       }
       if (e?.status === 404) {
         return { ok: false, missing: true, tried, message: String(e?.message ?? e) }
@@ -426,7 +458,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
     !!today && !isClaimed(today) && !/解锁/.test(today.button) &&
     (today.status === 3 || /待领|可领|去领|签到/.test(today.button))
   const reason = claim?.refused
-    ? `ima 只允许官方客户端领取（服务端 403）${today?.reward ? `，日历显示今天可领 ${today.rewardText || today.reward + " 算力"}` : ""}；打开 ima 客户端点一次「签到」，本插件下次会在流水里复核到账`
+    ? `ima 拒绝了签到请求（HTTP 403：客户端指纹缺失或不匹配）${today?.reward ? `，日历显示今天可领 ${today.rewardText || today.reward + " 算力"}` : ""}；当前登录态可能来自旧版/不完整的本机导入，请在 magpie 的 ima 登录页重新扫码，或粘贴官方客户端请求里的完整 x-ima-cookie 后重试`
     : claimError
       ? claimError
       : claim?.message
@@ -440,7 +472,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
               : "读取不到签到状态"
   return {
     outcome: "failed",
-    ...(claim?.refused ? { actionRequired: true } : {}),
+    ...(claim?.refused ? { refused: true } : {}),
     message: `签到未完成：${String(reason).slice(0, 180)}`,
   }
 }

@@ -298,10 +298,18 @@ test("签到判定：六种情况各自的 outcome", () => {
   assert.equal(claimed.outcome, "claimed")
   assert.equal(claimed.credit, 50)
 
-  // 领取被服务端拒绝（403）→ failed，且消息里给出可执行的办法
+  // 领取被 403 指纹校验拒绝 → failed，消息指出重新登录，不锁到次日
   const refused = summarizeCheckin({ claim: { ok: false, refused: true }, now })
   assert.equal(refused.outcome, "failed")
-  assert.match(refused.message, /客户端/)
+  assert.equal(refused.refused, true)
+  assert.equal(refused.until, undefined)
+  assert.match(refused.message, /指纹|重新扫码/)
+  assert.doesNotMatch(refused.message, /只允许官方|只放官方/)
+
+  // 上游 code 1002 today already checked in → already → done
+  const already = summarizeCheckin({ claim: { ok: false, already: true, code: 1002, message: "today already checked in" }, now })
+  assert.equal(already.outcome, "done")
+  assert.doesNotMatch(already.message, /失败|未完成/)
 
   // 日历说已领 → done
   const done = summarizeCheckin({

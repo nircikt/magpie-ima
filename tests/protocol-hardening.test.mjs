@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import { ImaPlugin, _internal } from "../index.mjs"
-import { claimDaily } from "../src/activity.mjs"
+import { claimDaily, summarizeCheckin } from "../src/activity.mjs"
 import { aggregateOpenAI, eventError, readImaStream, transcript } from "../src/chat.mjs"
 import { ImaError, _http, postSSE } from "../src/http.mjs"
 import { withRefreshLock } from "../src/file-lock.mjs"
@@ -172,6 +172,93 @@ test("签到使用官方 check_in 的 {type:1} 形状并识别 rewardReceived", 
   assert.deepEqual(sent, { type: 1 })
   assert.equal(result.ok, true)
   assert.equal(result.credit, 50)
+})
+
+test("签到识别真实上游响应：snake_case reward_received=50 才算 claimed", async () => {
+  let calls = 0
+  const result = await claimDaily(account, {
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(
+        JSON.stringify({ banner: "生活是旷野，不是轨道", code: 0, msg: "ok", reward_received: 50, reward_total: 50, type: 1 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(result.ok, true)
+  assert.equal(result.credit, 50)
+  assert.equal(summarizeCheckin({ claim: result }).outcome, "claimed")
+  assert.equal(summarizeCheckin({ claim: result }).credit, 50)
+})
+
+test("签到重复领取 code 1002 today already checked in → already → done，不是 failed", async () => {
+  let calls = 0
+  const result = await claimDaily(account, {
+    fetchImpl: async () => {
+      calls += 1
+      return new Response(JSON.stringify({ code: 1002, msg: "today already checked in" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(result.ok, false)
+  assert.equal(result.already, true)
+  assert.equal(result.code, 1002)
+  const summary = summarizeCheckin({ claim: result })
+  assert.equal(summary.outcome, "done")
+  assert.doesNotMatch(summary.message, /失败|未完成/)
+})
+
+test("签到 HTTP 403 是客户端指纹缺失/不匹配：只打一次，不锁次日，不冒充官方独占", async () => {
+  let calls = 0
+  const result = await claimDaily(account, {
+    fetchImpl: async () => {
+      calls += 1
+      return new Response("", { status: 403 })
+    },
+  })
+  assert.equal(calls, 1, "403 不重放非幂等写请求")
+  assert.equal(result.refused, true)
+  assert.equal(result.status, 403)
+  assert.match(result.message, /指纹/)
+  const summary = summarizeCheckin({ claim: result })
+  assert.equal(summary.outcome, "failed")
+  assert.equal(summary.refused, true)
+  assert.equal(summary.until, undefined)
+  assert.equal(summary.actionRequired, undefined)
+  assert.doesNotMatch(summary.message, /只允许官方|只放官方/)
+  assert.match(summary.message, /重新扫码|x-ima-cookie/)
+})
+
+test("“今日已领取失败”是真失败，不能按 already 收敛成 done", async () => {
+  const result = await claimDaily(account, {
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ code: 2001, msg: "今日已领取失败，请稍后再试" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+  })
+  assert.equal(result.already, undefined)
+  assert.match(result.message, /已领取失败/)
+  assert.equal(summarizeCheckin({ claim: result }).outcome, "failed")
+})
+
+test("热重载遇到旧签到判据版本：清掉跨版本 action_required/inactive memo", async () => {
+  const key = Symbol.for("magpie:ima:provider-state")
+  const state = globalThis[key]
+  assert.ok(state?.claiming instanceof Map)
+  state.claiming.set("stale-account|2026-12-19", {
+    at: Date.now(),
+    ttl: 12 * 3600_000,
+    result: { outcome: "action_required", message: "旧版误判：只允许官方客户端" },
+  })
+  state.claimPolicyVersion = "1.0.23-old"
+  await import(`../index.mjs?claim-policy-reload=${Date.now()}`)
+  assert.equal(state.claimPolicyVersion, "1.0.24-fingerprint")
+  assert.equal(state.claiming.has("stale-account|2026-12-19"), false)
 })
 
 test("网络故障在对话入口映射 503 kept，而不是 502", async () => {

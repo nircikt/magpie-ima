@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.0.24 — 2026-12-19
+
+- **纠正签到 403 的误判**：1.0.23 说 `check_in` 只放官方客户端点按，实测不成立。用有效宿主登录态发 `{"type":1}` 已直接领取成功：HTTP 200 + `{"code":0,"msg":"ok","reward_received":50,"reward_total":50,"type":1}`，活动日历从「今日可领 50算力」变为「已签 1 天 · 已领」，流水出现「每日登录福利 +50」。此前 403 是 `IMA-Q36` 缺失或与登录态不匹配，不是服务端禁止第三方领取。
+- **修复重复签到误报失败**：上游重复领取回 HTTP 200 + `code:1002 msg:"today already checked in"`，旧代码走通用失败；现在归一为 `already:true`，宿主签到判定为 `done`。
+- **403 改为可修复失败，不再锁次日**：403 现在返回 `failed + refused:true`，提示重新扫码或粘贴完整官方 `x-ima-cookie` 修正 `IMA-Q36`/`IMA-IUA`，插件本地冷却 30 分钟，不写 `until`、不返回 `action_required`/`inactive`，也不再把旧版误判锁到次日零点。
+- **跨热重载清旧签到 memo**：`globalThis` 签到状态按 `CLAIM_POLICY_VERSION` 失效。1.0.23/旧版留下的 `action_required` memo 在 1.0.24 加载时清除，避免升级后插件内部直接返回旧错误。
+- **新增卡片「立即签到（直接领取）」**：与宿主定时 checkin 走同一 `claimDaily` 路径；成功、重复、403 都给明确反馈，成功或重复后清本地 memo，便于立即重试。
+- **doctor 优先用 magpie 宿主登录态**：本机客户端 token 过期时不再把免费目录/算力/活动/流水四条全报异常；同 UID 的宿主有效账号可直接体检，`--checkin` 继续走真实插件钩子。
+- **文档/额度卡同步**：额度卡不再写「需在官方客户端、第三方被 403 拒」；`docs/protocol.md`、`docs/discovery.md`、README 更新为真实可领结论。回归 180 → 186，`check` 27/27。
+
 ## 1.0.23 — 2026-12-19
 
 - **签到请求改成官方真实形状**：反查 `copilot-token-daily-checkin` 的 lazy bundle，`check_in` 只有一个 body：`{"type":1}`（1=Daily，2=WeeklyBonus），返回字段是 `rewardReceived` / `rewardTotal`。旧实现按 `reward_type` 拼了 4 档 body，都不是这个接口的形状，只会白撞非幂等写端点；现在只发一次官方形状，并识别 `rewardReceived`。

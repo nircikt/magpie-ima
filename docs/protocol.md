@@ -55,7 +55,7 @@ ima 的问答端点只接受一个 `question` 字符串，没有原生 `tools` /
 | 3 | 短时间连问太多（实测 5–10s 自愈） | 插件内部 pacing + 有界重试；仍忙才 429 纯 rate 文案（不含 credit/broke，避免整账号 rest 30min） |
 | 1411 | 该账号不能用这个模型 | 404 |
 | 300104 | Copilot 通道拒绝（实测算力余额 0 / 权益未开通） | 402 + kept，无 Retry-After；提示领取每日福利/充值，免费模型仍可用 |
-| HTTP 403 | 客户端身份被拒（路由存在） | 不重试，如实说明 |
+| HTTP 403 | 客户端指纹缺失或不匹配（`IMA-Q36` / `IMA-IUA` 与登录态不一致） | 不重放写请求；提示重新扫码/粘贴完整官方 cookie；不锁到次日 |
 
 ## 活动与签到：路由存在性实测
 
@@ -93,9 +93,8 @@ curl -sS -X POST https://ima.qq.com/cgi-bin/daily_login_activity/sign -d '{}'
 所以签到的判定顺序是：
 
 1. 流水里今天已有福利 → `done`，金额取自流水（服务端的钱，不是我们领的）；
-2. 活动日历说今天可领 → 调 `check_in`；成功 `claimed`；
-3. 被 403 → 支持 `checkinActionRequired` 的新宿主记 `action_required`；旧宿主记
-   `inactive`（不每 30s 重打非幂等写端点），都给次日零点 `until`，消息里写清「打开 ima 客户端点一次，插件会在流水里复核」；
+2. 活动日历说今天可领 → 调 `check_in`（唯一真实 body `{"type":1}`）；HTTP 200 + `code:0` 且 `reward_received`/`rewardReceived` > 0 → `claimed`；HTTP 200 + `code:1002` `today already checked in` → `already` → `done`；
+3. HTTP 403 → `failed` + `refused:true`：这是指纹缺失/不匹配，不是「官方客户端独占」。只发一次写请求，插件本地冷却 30 分钟，不写 `until`、不返回 `action_required`/`inactive`；提示重新扫码或粘贴官方客户端请求里的完整 `x-ima-cookie` 后重试；
 4. 日历说已过期/已领 → `ineligible` / `done`；
 5. 什么都读不到 → `failed`（可重试）。
 
@@ -123,5 +122,6 @@ ima 不返回 token 用量，所以 OpenAI 的 `usage` 一律写 0。
 
 ima 网页版的 bundle 里有一组操作位接口（`query_res_slots`、`get_available_activities`、
 `get_activity_info`、`complete_activity`、`report_activity` 等）。1.0.21 已接入只读
-`activity_tab/query_res_slots`（含 `_nl` 回退）做奖励发现，并在额度卡/卡片动作里跳官方
-领取页；`complete_activity` / `report_activity` 等写端点未验证，不自动领、不绕过 403。
+`activity_tab/query_res_slots`（含 `_nl` 回退）做奖励发现，并在额度卡/卡片动作里打开官方
+福利页；`complete_activity` / `report_activity` 等写端点未验证，不自动领。每日福利的
+`daily_login_activity/check_in` 已实测可领（见上），卡片「立即签到」直接调用同一路径。

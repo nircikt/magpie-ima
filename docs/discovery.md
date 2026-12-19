@@ -35,7 +35,8 @@
 | WebSocket / AG-UI / 私有 RPC | candidate：未见公开入口 | 若后续抓包发现，另建协议适配器 |
 | 原生 tools / function calling | unsupported：问答仅收单字符串 | `toolcall:false`，不伪造文本工具桥 |
 | 会话历史读取 | candidate：`session_logic/get_session` 路由存在，需有效 session_id 验形状 | 当前仍由客户端拼历史，不默认启用 |
-| 奖励自动领取 | blocked：`check_in` / `complete_activity` 等写端点对第三方客户端 403 或未验证 | 只读发现 + 一键开官方领取页，不代领 |
+| 每日福利 `check_in` | verified：`{"type":1}` + 有效宿主登录态 HTTP 200 `code:0`、`reward_received:50`；重复 `code:1002` | 宿主签到与卡片「立即签到」直接领取，流水复核到账 |
+| 其它活动写端点 | candidate/unsupported：`complete_activity` 等未验证 | 只读发现 + 打开官方福利页，不自动领 |
 
 ## 升级后的复验
 

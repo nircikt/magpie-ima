@@ -14,9 +14,11 @@ import { homedir } from "node:os"
 import { connect } from "node:net"
 import { pathToFileURL } from "node:url"
 import { createHash } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 
 const { HOST, PROVIDER } = await import("../src/constants.mjs")
-const { recordOf, beijingDay } = await import("../src/account.mjs")
+const { recordOf, beijingDay, normalize } = await import("../src/account.mjs")
 const { localCandidates, importLocalLogin } = await import("../src/login-local.mjs")
 const { readModels } = await import("../src/endpoints.mjs")
 const { readBalance, readActivity, readHistory, todayGrants, dailyGrants, clearActivityCache } = await import("../src/activity.mjs")
@@ -25,6 +27,19 @@ const { ImaPlugin } = await import("../index.mjs")
 const mask = (s) => {
   const v = String(s ?? "")
   return v ? `sha256:${createHash("sha256").update(v).digest("hex").slice(0, 8)}…(${v.length})` : "(空)"
+}
+
+/** magpie 正在用的 ima 登录态优先：本机客户端 token 可能早已过期，宿主手里那张才是插件实际使用的。 */
+function hostAccount() {
+  try {
+    const file = join(process.env.USERPROFILE || homedir(), ".config", "magpie", "plugin-auth.json")
+    if (!existsSync(file)) return null
+    const raw = JSON.parse(readFileSync(file, "utf8"))?.ima
+    const account = normalize(raw)
+    return account && account.expires > Date.now() ? account : null
+  } catch {
+    return null
+  }
 }
 
 /** 探一个 TCP 端口：宿主给插件注入的代理死没死，比猜「token 过期」快得多。 */
@@ -120,6 +135,12 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
       sayJson(report)
     }
     return 1
+  }
+
+  const host = hostAccount()
+  if (host && (!account.uid || host.uid === account.uid)) {
+    account = host
+    from = "magpie 宿主"
   }
 
   add("登录态", true, `uid=${account.uid || "(无)"} access=${mask(account.access)} refresh=${mask(account.refresh)} 来源=${from}`)

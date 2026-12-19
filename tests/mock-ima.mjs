@@ -39,7 +39,7 @@ export async function startMock(overrides = {}) {
   const state = {
     freeRows: FREE_ROWS,
     copilotRows: COPILOT_ROWS,
-    checkin: "ok", // ok | refused | already | missing
+    checkin: "ok", // ok | refused | already | already1002 | missing
     balance: { balance: "279", display_amount: "279.4", display_activity_amount: "279.4", display_paid_amount: "0", real_balance: "0" },
     grants: [],
     activityRows: [],
@@ -98,6 +98,7 @@ export async function startMock(overrides = {}) {
           return res.end()
         }
         if (state.checkin === "already") return json(res, { code: 0, msg: "今日已签到" })
+        if (state.checkin === "already1002") return json(res, { code: 1002, msg: "today already checked in" })
         return json(res, { code: 0, reward: 50, msg: "签到成功" })
       }
 
