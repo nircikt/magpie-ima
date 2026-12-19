@@ -44,8 +44,10 @@ const state = (globalThis[STATE_KEY] ??= {
   activityInflight: new Map(),
   rewardCache: new Map(),
   rewardInflight: new Map(),
+  availableCache: new Map(),
+  availableInflight: new Map(),
 })
-const { cache, balanceCache, historyCache, balanceInflight, historyInflight, activityInflight, rewardCache, rewardInflight } = state
+const { cache, balanceCache, historyCache, balanceInflight, historyInflight, activityInflight, rewardCache, rewardInflight, availableCache, availableInflight } = state
 // 缓存键必须带 token 指纹：同一 uid 换了一张坏票时，不能复用旧票的成功余额，
 // 否则鉴权失败被缓存掩盖。账号身份前缀用于按账号整体失效。
 const uidOf = (account) => accountIdentity(account)
@@ -198,6 +200,8 @@ export async function readActivity(account, { now = Date.now(), fetchImpl, signa
         checkinDays: numOrNull(env?.checkin_days ?? env?.checkinDays),
         totalRewardPoints: numOrNull(env?.total_reward_points ?? env?.totalRewardPoints),
         today: days.find((d) => d.day === "今日") || days.find((d) => d.day === today) || null,
+        // 周奖励/连签奖励只做只读呈现：不自动写 type:2，先等真实响应证据。
+        weekly: days.find((d) => /连续\s*7|满签|周奖励|本周/.test(`${d.day} ${d.button}`)) || null,
         // 「已领取」里也有「领取」两个字：先判已领，再判可领；满签奖励那行
         // button 是「连续7天签到解锁」，带「解锁」，不算可领
         claimable: days.filter(
@@ -267,6 +271,7 @@ export function invalidateActivityCache(account) {
   const prefix = `${uidOf(account)}|`
   for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k)
   for (const k of rewardCache.keys()) if (k.startsWith(prefix)) rewardCache.delete(k)
+  for (const k of availableCache.keys()) if (k.startsWith(prefix)) availableCache.delete(k)
 }
 export function invalidateBalanceCache(account) {
   const prefix = `${uidOf(account)}|`
@@ -279,10 +284,12 @@ export function clearActivityCaches() {
   balanceCache.clear()
   historyCache.clear()
   rewardCache.clear()
+  availableCache.clear()
   activityInflight.clear()
   balanceInflight.clear()
   historyInflight.clear()
   rewardInflight.clear()
+  availableInflight.clear()
 }
 
 /** 今天的到账流水，按北京时间切日。 */
@@ -422,6 +429,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
     const credit = daily.reduce((n, g) => n + g.amount, 0)
     return {
       outcome: "done",
+      code: 0,
       ...(credit > 0 ? { credit } : {}),
       message: `每日登录福利 +${credit || "?"} 算力（流水实证 ${new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })}）`,
     }
@@ -430,6 +438,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
   if (claim?.already) {
     return {
       outcome: "done",
+      code: num(claim.code) || 1002,
       ...(num(claim.credit) > 0 ? { credit: num(claim.credit) } : {}),
       message: `今日已签到${claim.message ? `（ima：${String(claim.message).slice(0, 80)}）` : ""}`,
     }
@@ -439,6 +448,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
     const credit = num(claim.credit)
     return {
       outcome: "claimed",
+      code: num(claim.env?.code) || 0,
       ...(credit > 0 ? { credit } : {}),
       message: credit > 0 ? `签到成功，+${credit} 算力` : "签到成功（ima 没回具体数值）",
     }
@@ -470,9 +480,11 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
             : activity?.ok
               ? "活动日历没有今天的可领签到行"
               : "读取不到签到状态"
+  const failCode = claim?.code || (Array.isArray(claim?.tried) && claim.tried.length ? claim.tried[claim.tried.length - 1]?.code : 0)
   return {
     outcome: "failed",
     ...(claim?.refused ? { refused: true } : {}),
+    ...(failCode ? { code: failCode } : {}),
     message: `签到未完成：${String(reason).slice(0, 180)}`,
   }
 }
@@ -525,6 +537,64 @@ export async function readRewardSlots(account, { fetchImpl, now = Date.now(), fo
     return await job
   } finally {
     if (rewardInflight.get(key) === job) rewardInflight.delete(key)
+  }
+}
+
+/**
+ * 只读活动列表发现（候选路由）。失败返回 []，不影响余额/日历。
+ * 这里只展示 title/status/reward，不调用 complete_activity/report_activity 等写端点。
+ */
+export async function readAvailableActivities(account, { fetchImpl, now = Date.now(), force = false } = {}) {
+  const key = keyOf(account)
+  const hit = availableCache.get(key)
+  if (!force && hit && now - hit.at < (hit.failed ? REWARD_FAIL_TTL_MS : REWARD_TTL_MS)) return hit.failed ? [] : hit.value
+  const flying = availableInflight.get(key)
+  if (flying) return flying
+  const job = (async () => {
+    let value = []
+    let failed = false
+    try {
+      let env = null
+      try {
+        env = await postJson(EP.availableActivities, {}, account, { timeout: 12_000, fetchImpl })
+      } catch {
+        env = await postJson(EP.availableActivitiesNl, {}, account, { timeout: 12_000, fetchImpl })
+      }
+      const rows = [env?.activities, env?.data?.activities, env?.list, env?.data?.list, env?.items, env?.data?.items].find(Array.isArray) ?? []
+      value = rows
+        .map((r) => {
+          // 实测 2026-12-19：infos 是 {"0":{entrance_text,jump_type,jump_url},...} 对象。
+          const infos = r?.infos && typeof r.infos === "object" ? Object.values(r.infos) : []
+          const first = infos.find((x) => x && typeof x === "object" && (x.entrance_text || x.jump_url)) || {}
+          const title = String(r?.title ?? r?.name ?? r?.act_name ?? r?.desc ?? first.entrance_text ?? "").slice(0, 80)
+          const desc = String(r?.description ?? r?.desc ?? r?.sub_title ?? r?.rule ?? "").slice(0, 160)
+          return {
+            activityId: String(r?.activity_id ?? r?.id ?? ""),
+            activityType: numOrNull(r?.activity_type),
+            title,
+            desc,
+            reward: rewardAmount(r?.reward ?? r?.reward_text ?? r?.award ?? ""),
+            status: numOrNull(r?.status ?? r?.user_act_status ?? r?.act_status),
+            redDot: r?.need_red_dot === true,
+            startTime: numOrNull(r?.start_time_ms ?? r?.startTime),
+            endTime: numOrNull(r?.end_time_ms ?? r?.endTime),
+            jumpUrl: String(r?.jump_url ?? r?.pc_jump_url ?? r?.url ?? first.jump_url ?? ""),
+            raw: r,
+          }
+        })
+        .filter((s) => s.title || s.desc || s.jumpUrl)
+    } catch {
+      failed = true
+    }
+    availableCache.set(key, { at: Date.now(), failed, value })
+    cap(availableCache)
+    return value
+  })()
+  availableInflight.set(key, job)
+  try {
+    return await job
+  } finally {
+    if (availableInflight.get(key) === job) availableInflight.delete(key)
   }
 }
 

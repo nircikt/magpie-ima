@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict"
 import { test, after } from "node:test"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, dirname } from "node:path"
 
@@ -120,4 +120,74 @@ test("登录态过期时相关步骤标为异常而不是挂死", async () => {
   assert.equal(code, 1)
   assert.match(out, /✗ 免费目录/)
   assert.match(out, /异常/)
+})
+
+test("--fix-checkin-state：有今日流水才备份并修成 done，清掉 until", async () => {
+  writeSeed()
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "plugin-checkin.json")
+  const stale = {
+    "ima|ima": {
+      day: new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10),
+      outcome: "action_required",
+      until: Date.now() + 86_400_000,
+      actionRequired: true,
+      refused: true,
+      code: 403,
+      msg: "旧版误判：只允许官方客户端领取",
+      past: [],
+    },
+  }
+  writeFileSync(file, JSON.stringify(stale), "utf8")
+  const { code, out } = await run({
+    args: ["--fix-checkin-state"],
+    grants: [{ title: "每日登录福利", amount: 50, ts: todayTs() }],
+  })
+  assert.equal(code, 0, out)
+  assert.match(out, /修复签到状态.*done/)
+  const next = JSON.parse(readFileSync(file, "utf8"))["ima|ima"]
+  assert.equal(next.outcome, "done")
+  assert.equal(next.until, undefined)
+  assert.equal(next.actionRequired, undefined)
+  assert.equal(next.refused, undefined)
+  assert.equal(next.code, undefined)
+  assert.match(next.msg, /每日登录福利 \+50/)
+  assert.equal(readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-")).length, 1)
+})
+
+test("--fix-checkin-state：今日没有每日福利流水时不覆盖旧状态", async () => {
+  writeSeed()
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "plugin-checkin.json")
+  const stale = { "ima|ima": { day: "2026-12-19", outcome: "action_required", until: 123, msg: "keep" } }
+  writeFileSync(file, JSON.stringify(stale), "utf8")
+  const { code, out } = await run({ args: ["--fix-checkin-state"], grants: [] })
+  assert.equal(code, 1)
+  assert.match(out, /今日流水没有每日福利/)
+  const next = JSON.parse(readFileSync(file, "utf8"))["ima|ima"]
+  assert.equal(next.outcome, "action_required")
+  assert.equal(next.until, 123)
+})
+
+test("--explain-checkin：打印判定链和宿主旧状态，不泄露 token", async () => {
+  writeSeed({ iua: "iua-doctor" })
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "plugin-checkin.json")
+  writeFileSync(file, JSON.stringify({ "ima|ima": { outcome: "action_required", code: 403, until: 999, msg: "old" } }), "utf8")
+  const { code, out } = await run({
+    args: ["--explain-checkin"],
+    grants: [{ title: "每日登录福利", amount: 50, ts: todayTs() }],
+    activityRows: [{ date: new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10), status: 4, button: "已领取", reward: 50 }],
+  })
+  assert.equal(code, 0, out)
+  assert.match(out, /签到解释/)
+  assert.match(out, /流水：今日已到账 \+50/)
+  assert.match(out, /宿主持久化：action_required · code=403 · until=999/)
+  assert.match(out, /指纹：cookie=有 · Q36=有 · IUA=有/)
+  assert.ok(!out.includes("tok-doctor"))
+  assert.ok(!out.includes("ref-doctor"))
+  assert.ok(existsSync(file))
 })

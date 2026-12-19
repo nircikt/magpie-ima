@@ -15,8 +15,9 @@ ima 没有公开 API 文档，这份文件记录的是**本仓库实现所依据
 | 算力余额 | `POST /cgi-bin/token_manager/get_balance` | 数字在**信封顶层** |
 | 收入/支出流水 | `POST /cgi-bin/token_manager/get_history` | `{tab:2, page_size:n}` |
 | 活动日历 | `POST /cgi-bin/daily_login_activity/get_activity_info` | 每天一行，带 `status` / `button` / `reward` |
-| 领取 | `POST /cgi-bin/daily_login_activity/check_in` | 官方客户端之外调用会被拒（见下） |
+| 每日领取 | `POST /cgi-bin/daily_login_activity/check_in` | 有效宿主登录态可直接领取：`{"type":1}` 实测成功，重复回 HTTP 200 + `code:1002`（见下）；周奖励 `type:2` 未验证 |
 | 奖励位发现 | `POST /cgi-bin/activity_tab/query_res_slots`（及 `activity_tab_nl` 回退） | 只读；`{resSlotTypes:[10,7],sceneType:6}` 返回 `slot_data`，含 `user_act_status` / `pc_jump_url` / `end_time_ms` |
+| 活动列表发现 | `POST /cgi-bin/activity_tab/get_available_activities`（及 `activity_tab_nl` 回退） | 只读（`{}` 类 GET 探测已验证）；返回 `code:0`、`activities:[{activity_id,activity_type,status,user_type,need_red_dot,rule,infos:{0:{entrance_text,jump_type,jump_url},…}}]`；只展示，不接写端点 |
 | 会话详情 | `POST /cgi-bin/session_logic/get_session` | 路由存在，`{}` 回 code 51 要求 session_id；当前未接入历史读取 |
 
 ## 请求头
@@ -56,6 +57,15 @@ ima 的问答端点只接受一个 `question` 字符串，没有原生 `tools` /
 | 1411 | 该账号不能用这个模型 | 404 |
 | 300104 | Copilot 通道拒绝（实测算力余额 0 / 权益未开通） | 402 + kept，无 Retry-After；提示领取每日福利/充值，免费模型仍可用 |
 | HTTP 403 | 客户端指纹缺失或不匹配（`IMA-Q36` / `IMA-IUA` 与登录态不一致） | 不重放写请求；提示重新扫码/粘贴完整官方 cookie；不锁到次日 |
+
+## Copilot 健康复检（仅余额提示）
+
+卡片动作「检查 Copilot 健康」只清掉余额/额度缓存并强制重读已验证的只读
+`get_balance`，据此提示算力是否恢复；它不调用 `init_session` / `qa`，也不写任何状态。
+真正的 Copilot 通道健康探活没有独立已验证端点：余额 > 0 不等于 Copilot 推理一定可用，
+而 `300104` 是账号态终局拒绝。因此「Copilot 健康复检」只能作为余额提示，
+独立的通道探活/健康判定仍为 candidate/unsupported，需真实 `init_session`/`qa`
+成功证据后才能升级为 verified。
 
 ## 活动与签到：路由存在性实测
 
@@ -118,10 +128,16 @@ ima 不返回 token 用量，所以 OpenAI 的 `usage` 一律写 0。
 `data:` 时按 SSE 形状兜底。`200 + {code:41}` 这类 JSON 业务信封仍按错误处理，
 不能变成空回答。
 
-## 前端脚本里读到的活动接口族
+## 只读发现与未验证端点
 
-ima 网页版的 bundle 里有一组操作位接口（`query_res_slots`、`get_available_activities`、
-`get_activity_info`、`complete_activity`、`report_activity` 等）。1.0.21 已接入只读
-`activity_tab/query_res_slots`（含 `_nl` 回退）做奖励发现，并在额度卡/卡片动作里打开官方
-福利页；`complete_activity` / `report_activity` 等写端点未验证，不自动领。每日福利的
-`daily_login_activity/check_in` 已实测可领（见上），卡片「立即签到」直接调用同一路径。
+- **已验证只读**：`activity_tab/query_res_slots`（及 `_nl` 回退）奖励位；
+  `activity_tab/get_available_activities`（及 `_nl` 回退）活动列表——2026-12-19
+  活体探针返回 `code:0` + `activities:[…]`，字段为 `activity_id` / `activity_type` /
+  `status` / `user_type` / `need_red_dot` / `rule` / `infos:{0:{entrance_text,jump_type,jump_url},…}`。
+  插件只读取展示，不写。
+- **每周奖励只读呈现**：日历里能看到明确的连签/周奖励行（例如
+  `连续7天签到解锁`），只展示，不调用周奖励写请求。
+  `check_in` 的 `type:2`（WeeklyBonus）是否可领尚未验证，当前不支持领取。
+- **未验证写端点**：`complete_activity`、`report_activity` 等不调用、不宣称支持。
+  唯一实测可用的写路径是每日福利的 `daily_login_activity/check_in` `{"type":1}`
+  （见上）；卡片「立即签到」直接调用同一路径。

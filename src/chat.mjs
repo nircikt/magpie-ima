@@ -580,16 +580,33 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs, includeRea
   }
 }
 
-export function errorResponse(status, message, { signIn, retryAfter, code } = {}) {
+function defaultPluginCode(status, code) {
+  if (code === 41) return "IMA_AUTH_EXPIRED"
+  if (code === 300104) return "IMA_COPILOT_DENIED"
+  if (code === 3 || status === 429) return "IMA_RATE_LIMITED"
+  if (status === 402) return "IMA_BILLING_REQUIRED"
+  if (status === 400) return "IMA_BAD_REQUEST"
+  if (status === 404) return "IMA_NOT_FOUND"
+  return "IMA_UPSTREAM_UNKNOWN"
+}
+
+export function errorResponse(status, message, { signIn, retryAfter, code, pluginCode, stage } = {}) {
   const headers = { "content-type": "application/json; charset=utf-8" }
   if (signIn) headers["X-Magpie-Sign-In"] = signIn
   if (retryAfter) headers["Retry-After"] = String(retryAfter)
+  if (Number.isFinite(Number(code)) && Number(code) !== 0) headers["X-Magpie-Error-Code"] = String(Number(code))
+  const stableCode = pluginCode || defaultPluginCode(Number(status) || 0, Number(code) || 0)
+  headers["X-Magpie-Plugin-Code"] = stableCode
   return new Response(
     JSON.stringify({
       error: {
         message: String(message ?? "ima 请求失败"),
         type: "api_error",
         code: Number.isFinite(Number(code)) && Number(code) !== 0 ? Number(code) : null,
+        plugin_code: stableCode,
+        upstream_code: Number.isFinite(Number(code)) ? Number(code) : null,
+        retryable: status === 429 || status === 502 || status === 503 || status === 504,
+        ...(stage ? { stage: String(stage).slice(0, 40) } : {}),
       },
     }),
     { status, headers },

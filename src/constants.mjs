@@ -37,6 +37,9 @@ export const EP = {
   // 只读奖励位发现（实测存在）：activity_tab / 免登录前缀两套。
   rewardSlots: BASE + "/activity_tab/query_res_slots",
   rewardSlotsNl: BASE + "/activity_tab_nl/query_res_slots",
+  // 只读活动列表发现（候选路由：真实响应形状以活体探测为准，不接写端点）。
+  availableActivities: BASE + "/activity_tab/get_available_activities",
+  availableActivitiesNl: BASE + "/activity_tab_nl/get_available_activities",
   // 会话详情（路由存在，参数校验明确）；只读，用于补历史形状验证。
   getSession: BASE + "/session_logic/get_session",
 }

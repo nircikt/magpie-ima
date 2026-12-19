@@ -40,11 +40,12 @@ import {
   SESSION_ROTATE_TURNS,
   SESSION_TTL_MS,
 } from "./src/constants.mjs"
-import { ImaError, cookieFor, isAuthFailure, stripImaPrefix } from "./src/http.mjs"
+import { ImaError, cookieFor, defaultIua, isAuthFailure, stripImaPrefix } from "./src/http.mjs"
 import {
   accountFromPaste,
   accountOf,
   beijingDay,
+  mergeFingerprint,
   recordOf,
   saveSeed,
   stale,
@@ -64,7 +65,7 @@ import { buildCatalog, staticModels } from "./src/models.mjs"
 import { initSession, ask, readModels, refreshToken } from "./src/endpoints.mjs"
 import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCache, invalidateHistoryCache, isClaimableSlot, readActivity, readBalance, readHistory, readRewardSlots, summarizeCheckin, todayGrants } from "./src/activity.mjs"
 import { invalidateUsageCache, readUsage } from "./src/usage.mjs"
-import { importLocalLogin } from "./src/login-local.mjs"
+import { hostAccountFor, importLocalLogin, localImportIssue } from "./src/login-local.mjs"
 import { startQrLogin } from "./src/login-qr.mjs"
 import { accountIdentity, tokenDigest } from "./src/identity.mjs"
 import { withRefreshLock } from "./src/file-lock.mjs"
@@ -94,12 +95,13 @@ const state = (globalThis[STATE_KEY] ??= {
   claiming: new Map(), // `${accountKey}|${day}` → { at, ttl, result }
   pendingSaves: new Map(), // accountKey → { next, oldAccess, oldRefresh }
   pacing: new Map(), // `${accountKey}|${robot}` → lastSendAt（最小发问间隔；串行性依赖宿主 maxConcurrency=1）
+  copilotDenied: new Map(), // accountKey → { at, code }；300104/零余额终局标记，用户点击健康检查才清
 })
 if (state.claimPolicyVersion !== CLAIM_POLICY_VERSION) {
   state.claiming?.clear?.()
   state.claimPolicyVersion = CLAIM_POLICY_VERSION
 }
-const { sessions, refreshing, catalogs, inflight, initiating, claiming, pendingSaves, pacing } = state
+const { sessions, refreshing, catalogs, inflight, initiating, claiming, pendingSaves, pacing, copilotDenied } = state
 for (const entry of journalRead()) {
   if (entry?.key && entry?.next?.access) pendingSaves.set(String(entry.key), entry)
 }
@@ -528,7 +530,10 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     // Copilot 余额闸门：余额 0 时不再白发上游 qa 撞 300104，直接终局 402（model 级）。
     if (model.robot === ROBOT.COPILOT) {
       const bal = await readBalance(account, { fetchImpl }).catch(() => null)
-      if (bal && Number(bal.total) <= 0) return errorResponse(402, COPILOT_ZERO_MSG, { signIn: "kept", code: COPILOT_DENIED_CODE })
+      if (bal && Number(bal.total) <= 0) {
+        copilotDenied.set(accountKeyOf(account), { at: Date.now(), code: COPILOT_DENIED_CODE })
+        return errorResponse(402, COPILOT_ZERO_MSG, { signIn: "kept", code: COPILOT_DENIED_CODE })
+      }
     }
 
     const { text, index } = lastUser(chat.messages)
@@ -582,6 +587,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       if (e instanceof ImaError && e.copilotDenied) {
         // 300104 是 Copilot 通道的账号态终局拒绝（实测算力余额 0），不是网络抖动。
         // 映射 402 + kept：不重试、不写 expired、不带 Retry-After，避免整账号 backoff。
+        copilotDenied.set(accountKeyOf(account), { at: Date.now(), code: e.code })
         return errorResponse(402, COPILOT_ZERO_MSG, { signIn: "kept", code: e.code })
       }
       // 上游真实 HTTP 状态要透传，不能全塌成 502：429 让宿主换号/退避，
@@ -655,12 +661,29 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           method: "auto",
           async callback() {
             try {
-              const account = importLocalLogin()
+              let account = importLocalLogin()
               if (!account) {
                 return {
                   type: "failed",
-                  error:
-                    "没找到本机 ima.copilot 的登录态。三种办法：① 打开客户端登录一次再退出；② 把导出的 JSON 放到 ~/.cache/magpie/ima/login.json；③ 改用上面的「微信扫码登录」。",
+                  error: `${localImportIssue(null)}。三种办法：① 打开客户端登录一次再退出；② 把导出的 JSON 放到 ~/.cache/magpie/ima/login.json；③ 改用上面的「微信扫码登录」。`,
+                }
+              }
+              // 同账号的宿主登录态已经验证可用时，复用它的设备指纹与原始 cookie；
+              // 本机 profile 的 Q36/IUA 可能来自旧版本，单独使用会被 403 拒。
+              const host = hostAccountFor(account.uid)
+              if (host) account = mergeFingerprint(account, host)
+              if (!account.iua) account = { ...account, iua: defaultIua() }
+              if (!account.cookie) account = { ...account, cookie: cookieFor(account) }
+              // 本机客户端的 access token 往往已过期；先 refresh 再验证，refresh 也失败才报失效。
+              if (Number(account.expires || 0) <= Date.now()) {
+                if (!account.refresh) {
+                  return { type: "failed", error: `本机导入失败：${localImportIssue(account, { auth: true })}` }
+                }
+                try {
+                  account = await refreshToken(account, { fetchImpl })
+                  if (!account.cookie) account = { ...account, cookie: cookieFor(account) }
+                } catch (e) {
+                  return { type: "failed", error: `本机导入失败：${localImportIssue(account, e?.auth || e?.refused ? e : { auth: true })}` }
                 }
               }
               // 导入也先验一次：旧种子可能早已死掉，不能直接报 success。
@@ -668,13 +691,14 @@ export const ImaPlugin = async (input = {}, options = {}) => {
                 await readModels(account, {}, { fetchImpl })
               } catch (e) {
                 if (e instanceof ImaError && e.auth) {
-                  return { type: "failed", error: `本机登录态已失效：${e.message}` }
+                  return { type: "failed", error: `本机导入失败：${localImportIssue(account, e)}` }
                 }
-                if (e?.refused) return { type: "failed", error: `ima 拒绝了这个客户端身份：${e.message}` }
+                if (e?.refused) return { type: "failed", error: `本机导入失败：${localImportIssue(account, e)}` }
+                // 网络抖动不代表登录态坏了：保留本地可继续用的账号。
               }
               return success(account)
             } catch (e) {
-              return { type: "failed", error: `读取本机登录态失败：${e?.message ?? e}` }
+              return { type: "failed", error: `读取本机登录态失败：${localImportIssue(null, e)}（${String(e?.message ?? e).slice(0, 120)}）` }
             }
           },
         }
@@ -905,14 +929,19 @@ export const ImaPlugin = async (input = {}, options = {}) => {
             force: opts?.asked === true || opts?.printOnly === true,
           })
           if (magpie?.cardActions === true) {
+            const actions = []
+            if (usage.checkin?.claimable) actions.push({ id: "claim-now", label: "立即签到（直接领取）" })
+            actions.push({ id: "open-imaclient", label: "打开 ima 客户端" })
+            actions.push({ id: "reimport-local", label: "重新导入本机登录" })
+            const includeCopilot = numOption("includeCopilot", true)
+            const denied = copilotDenied.has(accountKeyOf(fresh))
+            if (includeCopilot && (denied || (Number.isFinite(Number(usage.balanceTotal)) && Number(usage.balanceTotal) <= 0))) {
+              actions.push({ id: "copilot-recheck", label: "检查 Copilot 健康" })
+            }
+            actions.push({ id: "open-claim", label: "打开福利页" })
             return {
               ...usage,
-              actions: [
-                { id: "claim-now", label: "立即签到（直接领取）" },
-                { id: "open-imaclient", label: "打开 ima 客户端" },
-                { id: "open-claim", label: "打开福利页" },
-                { id: "reimport-local", label: "重新导入本机登录" },
-              ],
+              actions: actions.slice(0, 4),
             }
           }
           return usage
@@ -1009,12 +1038,31 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           const day = k.slice(k.lastIndexOf("|") + 1)
           if (!keepDays.has(day)) claiming.delete(k)
         }
-        log(`签到（${provider?.id ?? PROVIDER}）：${result.outcome} ${result.message ?? ""}`, "info")
+        log(`签到（${provider?.id ?? PROVIDER}）：${result.outcome}${result.code ? ` code=${result.code}` : ""} ${result.message ?? ""}`, "info")
         return result
       },
 
       async action(_getAuth, _provider, { id } = {}) {
         if (id === "open-imaclient") return { url: HOST.startsWith("https://") ? HOST : "https://ima.qq.com" }
+        if (id === "copilot-recheck") {
+          let account
+          try {
+            account = accountOf(await _getAuth())
+            if (!account?.access) return { message: "ima 尚未登录，无法检查 Copilot。" }
+            account = await ensureFresh(account)
+            invalidateBalanceCache(account)
+            invalidateUsageCache(account)
+            const bal = await readBalance(account, { fetchImpl, force: true })
+            const total = Number(bal.total)
+            if (Number.isFinite(total) && total > 0) {
+              copilotDenied.delete(accountKeyOf(account))
+              return { message: `Copilot 余额已恢复：${total} ${bal.unit || "算力"}。本地终局标记已清除，可重新勾选 copilot 模型；若上游仍回 300104，属于账号权益未恢复。` }
+            }
+            return { message: `Copilot 仍不可用：当前算力 ${Number.isFinite(total) ? total : "读不到"}。请先领取每日福利或充值后再试。` }
+          } catch (e) {
+            return { message: `Copilot 健康检查失败：${String(e?.message ?? e).slice(0, 160)}` }
+          }
+        }
         if (id === "claim-now") {
           // 用户手点的立即签到：与宿主定时 checkin 共用 claimDaily，不另造
           // 请求形状。成功后清掉进程内签到 memo，下一次宿主 checkin 会从
@@ -1060,15 +1108,55 @@ export const ImaPlugin = async (input = {}, options = {}) => {
               const url = slots.find((s) => isClaimableSlot(s) && s.jumpUrl)?.jumpUrl || ""
               if (url) {
                 const parsed = new URL(url)
-                if (parsed.protocol === "https:" || parsed.protocol === "http:") return { url: parsed.href }
+                const host = parsed.hostname.toLowerCase()
+                if (parsed.protocol === "https:" && (host === "ima.qq.com" || host.endsWith(".ima.qq.com"))) return { url: parsed.href }
               }
             }
           } catch {}
           return { url: HOST.startsWith("https://") ? HOST : "https://ima.qq.com" }
         }
         if (id === "reimport-local") {
-          return {
-            message: "请在 magpie 的 ima 登录页选择「用本机 ima.copilot 客户端」，或重新扫码登录。",
+          let current = null
+          try {
+            current = accountOf(await _getAuth())
+          } catch {}
+          let next = importLocalLogin()
+          if (!next) {
+            return { message: "没有找到本机 ima.copilot 登录态：请先在客户端登录一次，或改用扫码登录/粘贴完整 x-ima-cookie。" }
+          }
+          try {
+            const donor = hostAccountFor(next.uid) || current
+            if (donor) next = mergeFingerprint(next, donor)
+            if (!next.iua) next = { ...next, iua: defaultIua() }
+            if (!next.cookie) next = { ...next, cookie: cookieFor(next) }
+            if (Number(next.expires || 0) <= Date.now()) {
+              if (!next.refresh) throw Object.assign(new Error(localImportIssue(next, { auth: true })), { auth: true })
+              next = await refreshToken(next, { fetchImpl })
+              if (!next.cookie) next = { ...next, cookie: cookieFor(next) }
+            }
+            await readModels(next, {}, { fetchImpl })
+            const oldKey = current ? accountKeyOf(current) : ""
+            const newKey = accountKeyOf(next)
+            await persist(next, current ?? next)
+            if (current) {
+              invalidateUsageCache(current)
+              invalidateActivityCache(current)
+              invalidateBalanceCache(current)
+              invalidateHistoryCache(current)
+            }
+            invalidateUsageCache(next)
+            invalidateActivityCache(next)
+            invalidateBalanceCache(next)
+            invalidateHistoryCache(next)
+            for (const k of [oldKey, newKey]) {
+              if (!k) continue
+              copilotDenied.delete(k)
+              for (const s of sessions.keys()) if (s.startsWith(`${k}|`)) sessions.delete(s)
+              for (const ck of claiming.keys()) if (ck.startsWith(`${k}|`)) claiming.delete(ck)
+            }
+            return { message: `已重新导入本机登录（${next.uid || "无 uid"}）并通过目录校验；额度/签到缓存已刷新。` }
+          } catch (e) {
+            return { message: `本机重新导入失败：${localImportIssue(next, e)}（${String(e?.message ?? e).slice(0, 120)}）` }
           }
         }
         return { message: `ima 没有这个卡片动作：${String(id ?? "")}` }

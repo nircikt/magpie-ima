@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 1.0.25 — 2026-12-19
+
+- **本机导入修复**：过期 token 先用 refresh 续期再验证，失败才报失效；同 UID 的 magpie 宿主有效登录态会复用已验证的 `IMA-Q36`/`IMA-IUA`/原始 `x-ima-cookie`，只替换成新导入的 token；没有宿主指纹时补默认 IUA 并保存完整 cookie。新增 `mergeFingerprint` 与导入失败分类（profile 未登录 / token 过期无 refresh / refresh 失效 / Q36 或 IUA 缺失 / 指纹不匹配 / 网络抖动）。
+- **doctor 新能力**：`--fix-checkin-state` 只在今日流水确有「每日登录福利」时，先备份 `plugin-checkin.json` 再原子写回 `done` 并清 `until`；没有到账流水拒绝覆盖。`--explain-checkin` 输出流水、日历、宿主持久化、指纹、结论五步判定链，不打印 token。
+- **PR CI 矩阵**：新增 `.github/workflows/ci.yml`，push main / pull_request 在 Node 20/22/24 上跑 `npm test` + `node scripts/check.mjs`；`publish.yml` 的 Release 步骤改为存在则 edit、不存在才 create，避免手工预建 Release 后 tag workflow 422。
+- **动态卡片动作**：额度卡只在今日可领时显示「立即签到」；余额为 0 或本地已记录 300104/零余额终局时显示「检查 Copilot 健康」，点按强制刷新余额、清除本地终局标记并给出恢复/仍不可用结论；「重新导入本机登录」现在会真正导入、续期、校验并写回宿主，不再只回一句提示；始终保留打开客户端、重新导入、打开福利页（最多 4 个）。
+- **额度卡更诚实**：只有上游给出今日奖励总额时才写 `used/remaining`（已领 50/0、可领 0/50）；其它信息窗口仍为 `aside:true` 且不编造数字。`readUsage` 额外返回 `checkin` 状态与 `balanceTotal` 供动作编排。
+- **只读活动/周奖励发现**：`get_available_activities` 活体确认可用（`activities[].infos.entrance_text/jump_url`），额度卡展示活动任务；日历的连签周奖励行只读展示（如「连续7天签到解锁」），不接 `type:2` 或任何活动写端点。
+- **README / 排障**：`README.en.md` 完整英文化；中英文 README 增加 403/1002/旧 action_required/300104/本机导入过期五类排障；协议与发现矩阵同步只读活动事实。
+- **结构化错误码**：错误响应新增稳定 `error.plugin_code`、`error.upstream_code`、`error.retryable`、`error.stage` 与 `X-Magpie-Plugin-Code` 头，保留原 HTTP 状态、`error.code`、`X-Magpie-Sign-In`、`Retry-After` 兼容宿主既有逻辑；签到日志带 numeric code。
+- **测试**：新增 `tests/optimization.test.mjs`（指纹合并、失败分类、签到状态机矩阵、claimDaily 分类、结构化错误码），doctor 增加修复/拒绝覆盖/解释链用例；196 项全过，`check` 27/27。
+
 ## 1.0.24 — 2026-12-19
 
 - **纠正签到 403 的误判**：1.0.23 说 `check_in` 只放官方客户端点按，实测不成立。用有效宿主登录态发 `{"type":1}` 已直接领取成功：HTTP 200 + `{"code":0,"msg":"ok","reward_received":50,"reward_total":50,"type":1}`，活动日历从「今日可领 50算力」变为「已签 1 天 · 已领」，流水出现「每日登录福利 +50」。此前 403 是 `IMA-Q36` 缺失或与登录态不匹配，不是服务端禁止第三方领取。

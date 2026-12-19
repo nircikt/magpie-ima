@@ -13,8 +13,8 @@
 import { homedir } from "node:os"
 import { connect } from "node:net"
 import { pathToFileURL } from "node:url"
-import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { createHash, randomBytes } from "node:crypto"
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 
 const { HOST, PROVIDER } = await import("../src/constants.mjs")
@@ -39,6 +39,74 @@ function hostAccount() {
     return account && account.expires > Date.now() ? account : null
   } catch {
     return null
+  }
+}
+
+function checkinStateFile() {
+  return join(process.env.USERPROFILE || homedir(), ".config", "magpie", "plugin-checkin.json")
+}
+
+function hostCheckinEntry() {
+  try {
+    const j = JSON.parse(readFileSync(checkinStateFile(), "utf8"))
+    const key = Object.keys(j).find((k) => k.startsWith(`${PROVIDER}|`))
+    return key ? { key, entry: j[key] } : null
+  } catch {
+    return null
+  }
+}
+
+function fixCheckinState(account, grants, add, sub) {
+  const daily = dailyGrants(grants)
+  if (!daily.length) {
+    add("修复签到状态", false, "今日流水没有每日福利，不能把宿主状态改成 done")
+    return false
+  }
+  const file = checkinStateFile()
+  if (!existsSync(file)) {
+    add("修复签到状态", false, `找不到 ${file}`)
+    return false
+  }
+  let tmp = ""
+  try {
+    const raw = readFileSync(file, "utf8")
+    const j = JSON.parse(raw)
+    const candidates = Object.keys(j).filter((k) => k.startsWith(`${PROVIDER}|`))
+    const uid = String(account?.uid || "")
+    const key =
+      candidates.find((k) => uid && k === `${PROVIDER}|${uid}`) ||
+      candidates.find((k) => uid && k.includes(uid)) ||
+      candidates.find((k) => k === `${PROVIDER}|${PROVIDER}`) ||
+      candidates[0] ||
+      `${PROVIDER}|${PROVIDER}`
+    const prev = j[key]
+    const credit = daily.reduce((n, g) => n + g.amount, 0)
+    const next = {
+      ...prev,
+      day: beijingDay(),
+      at: new Date().toISOString(),
+      outcome: "done",
+      credit,
+      msg: `每日登录福利 +${credit} 算力（流水实证）`,
+    }
+    delete next.until
+    for (const k of ["actionRequired", "refused", "retryAt", "code"]) delete next[k]
+    const stamp = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomBytes(4).toString("hex")}`
+    const backup = `${file}.bak-${stamp}`
+    writeFileSync(backup, raw, "utf8")
+    j[key] = next
+    tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
+    writeFileSync(tmp, JSON.stringify(j, null, 2) + "\n", "utf8")
+    renameSync(tmp, file)
+    add("修复签到状态", true, `已写回 done（备份 ${backup}）`)
+    if (prev) sub(`旧状态：${prev.outcome || "无"}${prev.until ? ` · until=${prev.until}` : ""}`)
+    return true
+  } catch (e) {
+    try {
+      if (tmp) unlinkSync(tmp)
+    } catch {}
+    add("修复签到状态", false, String(e?.message ?? e))
+    return false
   }
 }
 
@@ -70,6 +138,8 @@ const probeTcp = (target, timeoutMs = 2500) =>
 export async function main({ argv = [], write = (s) => process.stdout.write(s), exit = (n) => n } = {}) {
   const asJson = argv.includes("--json")
   const doCheckin = argv.includes("--checkin")
+  const doFixCheckinState = argv.includes("--fix-checkin-state")
+  const doExplainCheckin = argv.includes("--explain-checkin")
   const say = (s) => write(asJson ? "" : s + "\n")
   const sayJson = (obj) => write(JSON.stringify(obj, null, 2) + "\n")
 
@@ -174,9 +244,12 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
   }
 
   // ⑤ 活动与流水
+  let activityState = null
+  let todayGrantRows = []
   try {
     clearActivityCache()
-    const act = await readActivity(account)
+    const act = await readActivity(account, { force: doExplainCheckin })
+    activityState = act
     if (!act.ok) add("活动日历", false, act.error)
     else
       add(
@@ -189,12 +262,29 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
   }
 
   try {
-    const grants = todayGrants(await readHistory(account), Date.now())
+    const grants = todayGrants(await readHistory(account, { force: doFixCheckinState || doExplainCheckin }), Date.now())
+    todayGrantRows = grants
     const daily = dailyGrants(grants)
     add("今日流水", true, `${grants.length} 笔${daily.length ? `，其中每日福利 ${daily.reduce((n, g) => n + g.amount, 0)} 算力` : "，暂时没有每日福利"}`)
     for (const g of grants.slice(0, 5)) sub(`${g.title} +${g.amount}`)
   } catch (e) {
     add("今日流水", false, String(e?.message ?? e))
+  }
+
+  if (doFixCheckinState) fixCheckinState(account, todayGrantRows, add, sub)
+
+  if (doExplainCheckin) {
+    const daily = dailyGrants(todayGrantRows)
+    const today = activityState?.today
+    const stored = hostCheckinEntry()?.entry
+    const target = today?.reward || 0
+    const credit = daily.reduce((n, g) => n + g.amount, 0)
+    add("签到解释", true, `今日流水每日福利 ${daily.length ? `+${credit}` : "无"} · 日历「${today?.button || "无"}」 · 宿主「${stored?.outcome || "无记录"}」`)
+    sub(`① 流水：${daily.length ? `今日已到账 +${credit} 算力` : "今天还没有每日福利入账"}`)
+    sub(`② 日历：${activityState?.ok ? `已签 ${activityState.checkinDays ?? "?"} 天 · 今日按钮「${today?.button || "无"}」${target ? ` · 奖励 ${target}` : ""}` : "读不到"}`)
+    sub(`③ 宿主持久化：${stored ? `${stored.outcome || "?"}${stored.code ? ` · code=${stored.code}` : ""}${stored.until ? ` · until=${stored.until}` : ""}` : "没有 ima 记录"}`)
+    sub(`④ 指纹：cookie=${account.cookie ? "有" : "缺"} · Q36=${account.q36 ? "有" : "缺"} · IUA=${account.iua ? "有" : "缺"} · token=${Number(account.expires || 0) > Date.now() ? "有效" : "过期"}`)
+    sub(`⑤ 判定：${daily.length ? "done（流水实证，不依赖宿主旧状态）" : activityState?.ok ? "可领/已领以日历与宿主 checkin 结果为准" : "读取不到签到状态"}`)
   }
 
   // ⑥ 插件自己怎么答（顺带验证 usage 钩子形状）

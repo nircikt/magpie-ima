@@ -16,7 +16,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, delimiter } from "node:path"
 import { CLIENT_TYPE, CLIENT_VERSION } from "./constants.mjs"
-import { normalize, readSeed, SEED_FILE } from "./account.mjs"
+import { accountOf, normalize, readSeed, SEED_FILE } from "./account.mjs"
 
 const readJson = (file) => {
   try {
@@ -204,6 +204,39 @@ export function importLocalLogin() {
     if (state) return { ...state, source: state.source || "seed:" + file }
   }
   return null
+}
+
+/** 同 UID 的 magpie 宿主登录态；只读，用于复用已经验证可用的设备指纹。 */
+export function hostAccountFor(uid) {
+  try {
+    const file = join(process.env.USERPROFILE || homedir(), ".config", "magpie", "plugin-auth.json")
+    const account = accountOf(readJson(file)?.ima)
+    if (!account?.access) return null
+    if (uid && String(account.uid || "") !== String(uid)) return null
+    return account
+  } catch {
+    return null
+  }
+}
+
+/** 本机导入失败时给出可执行的分类，不打印 token/cookie。 */
+export function localImportIssue(account, error = null) {
+  if (!account) {
+    return error
+      ? "读取本机 profile 失败（凭证损坏、DPAPI 解不开或文件不可读）"
+      : "profile 未登录，或没有可读的客户端凭证/种子文件"
+  }
+  if (error) {
+    if (error.auth) {
+      if (!account.refresh) return "token 已过期且没有 refresh_token，请重新登录官方客户端或扫码"
+      return "token 已过期且 refresh 续期失败（refresh_token 可能已被轮换或失效）"
+    }
+    if (error.refused) return "Q36/IUA 客户端指纹与登录态不匹配，请重新扫码或粘贴官方请求的完整 x-ima-cookie"
+    if (error.network || error.timeout) return "导入校验时网络不通（不是登录态已失效）"
+  }
+  if (!account.q36) return "客户端指纹缺少 IMA-Q36，服务端会当成另一台设备"
+  if (!account.iua) return "客户端指纹缺少 IMA-IUA，签到可能被 403 拒绝"
+  return ""
 }
 
 /** 诊断用：本机能看到的候选路径（不读凭据内容）。 */

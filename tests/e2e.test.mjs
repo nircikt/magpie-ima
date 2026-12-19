@@ -22,7 +22,7 @@ process.env.MAGPIE_IMA_HOST = mock.url
 
 const { ImaPlugin } = await import("../index.mjs")
 const { exchangeLogin } = await import("../src/login-qr.mjs")
-const { accountOf, beijingDay, beijingMidnight } = await import("../src/account.mjs")
+const { accountOf, beijingDay, beijingMidnight, saveSeed, SEED_FILE } = await import("../src/account.mjs")
 
 // 「今天」的流水时间戳：刚过北京零点时 Date.now()-1h 会落到昨天，
 // 用 max(今天零点+1s, now-60s) 保证既在今天又不晚于现在。
@@ -198,7 +198,9 @@ test("额度卡片：总额 + 每日福利 + 活动算力，全部 aside", async
   mock.state.activityRows = [
     { date: today, status: 4, button: "已领取", reward: 50 },
     { date: yesterday, status: 4, button: "已领取", reward: 50 },
+    { date: "连续7天", status: 1, button: "连续7天签到解锁", reward: "100算力" },
   ]
+  mock.state.availableActivities = [{ activity_id: "act-1", activity_type: 1001, status: 0, infos: { "0": { entrance_text: "每日任务", jump_url: "https://ima.qq.com/task" } } }]
   const usage = await plugin.auth.usage(async () => record("u-usage"))
   assert.equal(usage.balance, "279.4 算力")
   assert.equal(usage.user, "u-usage")
@@ -206,21 +208,54 @@ test("额度卡片：总额 + 每日福利 + 活动算力，全部 aside", async
   assert.ok(names.includes("每日福利"))
   assert.ok(names.includes("活动算力"))
   assert.ok(names.includes("签到日历"))
+  assert.ok(names.includes("活动任务"))
   assert.ok(usage.windows.every((w) => w.aside === true), "全部 aside：不画假占比")
   assert.match(usage.windows.find((w) => w.name === "每日福利").display, /今日已到账 \+50/)
+  assert.match(usage.windows.find((w) => w.name === "签到日历").display, /周奖励/)
+  assert.equal(usage.checkin.weekly, "连续7天签到解锁")
   mock.state.grants = []
   mock.state.activityRows = []
+  mock.state.availableActivities = []
 })
 
 test("新版宿主 cardActions：额度卡暴露可执行动作", async () => {
   const plugin = await ImaPlugin({ magpie: { option: () => undefined, cardActions: true } })
   const usage = await plugin.auth.usage(async () => record("u-actions"))
-  assert.deepEqual(usage.actions.map((a) => a.id), ["claim-now", "open-imaclient", "open-claim", "reimport-local"])
-  assert.equal(usage.actions.length, 4, "宿主只显示前 4 个动作")
+  assert.deepEqual(usage.actions.map((a) => a.id), ["open-imaclient", "reimport-local", "open-claim"])
+  assert.ok(usage.actions.length <= 4, "宿主只显示前 4 个动作")
   const open = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "open-imaclient" })
   assert.match(open.url, /^https:/)
   const reimport = await plugin.auth.action(async () => record("u-actions"), { id: "ima" }, { id: "reimport-local" })
   assert.match(reimport.message, /本机|扫码/)
+})
+
+test("动态动作：可领时出现 claim-now；余额 0 时出现 copilot-recheck", async () => {
+  const today = beijingDay()
+  mock.state.grants = []
+  mock.state.activityRows = [{ date: today, status: 3, button: "签到", reward: 50 }]
+  const plugin = await ImaPlugin({ magpie: { option: () => undefined, cardActions: true } })
+  const claimable = await plugin.auth.usage(async () => record("u-actions-claimable"))
+  assert.deepEqual(claimable.actions.map((a) => a.id), ["claim-now", "open-imaclient", "reimport-local", "open-claim"])
+  assert.equal(claimable.checkin.claimable, true)
+  assert.equal(claimable.checkin.target, 50)
+  const daily = claimable.windows.find((w) => w.name === "每日福利")
+  assert.equal(daily.used, 0)
+  assert.equal(daily.remaining, 50)
+  const oldBalance = mock.state.balance
+  mock.state.activityRows = []
+  mock.state.balance = { balance: "0", display_amount: "0", display_activity_amount: "0", display_paid_amount: "0", real_balance: "0" }
+  try {
+    const zero = await plugin.auth.usage(async () => record("u-actions-zero"))
+    assert.deepEqual(zero.actions.map((a) => a.id), ["open-imaclient", "reimport-local", "copilot-recheck", "open-claim"])
+    assert.equal(zero.balanceTotal, 0)
+    const still = await plugin.auth.action(async () => record("u-actions-zero"), { id: "ima" }, { id: "copilot-recheck" })
+    assert.match(still.message, /仍不可用|0/)
+    mock.state.balance = oldBalance
+    const back = await plugin.auth.action(async () => record("u-actions-zero"), { id: "ima" }, { id: "copilot-recheck" })
+    assert.match(back.message, /已恢复/)
+  } finally {
+    mock.state.balance = oldBalance
+  }
 })
 
 test("卡片立即签到：真实领取 +50 → 文案到账；再次点按 code 1002 → 今日已签到", async () => {
@@ -381,6 +416,32 @@ test("本机导入在没有客户端时给出可执行的提示", async () => {
   const r = await local.authorize().then((x) => x.callback())
   assert.equal(r.type, "failed")
   assert.match(r.error, /扫码|种子|JSON/)
+})
+
+test("本机导入过期 token：先 refresh 再验证，保存续期后的 cookie", async () => {
+  saveSeed({
+    access: "expired-tok",
+    refresh: "ref-local",
+    expires: Date.now() - 60_000,
+    uid: "u-local",
+    guid: "g-local",
+    q36: "q36-local",
+    clientType: "256021",
+    extensionVersion: "5.16.12",
+    cookie: "PLATFORM=H5; CLIENT-TYPE=256021; IMA-Q36=q36-local; IMA-UID=u-local; IMA-TOKEN=expired-tok; IMA-REFRESH-TOKEN=ref-local",
+  })
+  try {
+    const { plugin } = await pluginWith()
+    const local = plugin.auth.methods.find((m) => /本机/.test(m.label))
+    const r = await local.authorize().then((x) => x.callback())
+    assert.equal(r.type, "success")
+    const a = accountOf(r)
+    assert.ok(a.expires > Date.now())
+    assert.match(a.cookie, /IMA-TOKEN=tok-\d+/)
+    assert.match(a.cookie, /IMA-REFRESH-TOKEN=ref-\d+/)
+  } finally {
+    rmSync(SEED_FILE, { force: true })
+  }
 })
 
 // ─── 配置钩子 ────────────────────────────────────────────────────────────────

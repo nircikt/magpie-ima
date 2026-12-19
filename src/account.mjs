@@ -207,6 +207,29 @@ export function applyTokens(account, { access, refresh, expires }) {
   return next
 }
 
+/**
+ * 用同 UID 的 magpie 宿主登录态补齐/覆盖客户端指纹。
+ *
+ * 本机 profile 里的 token 可能早已过期，Q36/IUA 也可能与旧版本客户端不成对；
+ * 宿主里已经能用 QR 登录态直接领签到，是同一账号时优先沿用它的设备指纹与原始
+ * x-ima-cookie，只把 access/refresh/expires 换成刚导入并续期后的值。
+ */
+export function mergeFingerprint(account, donor) {
+  if (!account || !donor || !account.access) return account
+  if (!account.uid || !donor.uid || String(account.uid) !== String(donor.uid)) return account
+  const next = { ...account }
+  for (const k of ["guid", "q36", "iua", "idType", "tokenType", "clientType", "extensionVersion"]) {
+    if (donor[k]) next[k] = donor[k]
+  }
+  if (donor.cookie) {
+    next.cookie = applyTokens(
+      { ...donor, cookie: donor.cookie },
+      { access: next.access, refresh: next.refresh, expires: next.expires },
+    ).cookie
+  }
+  return normalize(next)
+}
+
 export function saveSeed(account) {
   const tmp = `${SEED_FILE}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
   try {

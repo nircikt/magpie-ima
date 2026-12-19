@@ -9,7 +9,7 @@
 
 import { USAGE_FAIL_TTL_MS, USAGE_TTL_MS } from "./constants.mjs"
 import { beijingDay } from "./account.mjs"
-import { activityGrants, dailyGrants, isClaimed, isClaimableSlot, readActivity, readBalance, readHistory, readRewardSlots, todayGrants } from "./activity.mjs"
+import { activityGrants, dailyGrants, isClaimed, isClaimableSlot, readActivity, readAvailableActivities, readBalance, readHistory, readRewardSlots, todayGrants } from "./activity.mjs"
 import { accountCacheKey, accountIdentity } from "./identity.mjs"
 
 // 跨热重载共享：插件重载会重新 import 本文件，但同一账号的额度仍在缓存里；
@@ -74,7 +74,7 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
     let failed = false
   try {
     // 四个请求互不依赖，并发发出：串行是 4 次往返，并发是 1 次。
-    const [balance, activity, history, slots] = await Promise.all([
+    const [balance, activity, history, slots, available] = await Promise.all([
       readBalance(account, { fetchImpl: doFetch, force }),
       readActivity(account, { now, fetchImpl: doFetch, force }).catch(() => null),
       readHistory(account, { fetchImpl: doFetch, force }).then(
@@ -82,6 +82,7 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
         (error) => ({ ok: false, error }),
       ),
       readRewardSlots(account, { fetchImpl: doFetch, now, force }).catch(() => []),
+      readAvailableActivities(account, { fetchImpl: doFetch, now, force }).catch(() => []),
     ])
     let grants = []
     try {
@@ -92,16 +93,25 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
 
     const windows = []
     const daily = dailyGrants(grants)
+    const dailyCredit = daily.reduce((n, g) => n + g.amount, 0)
+    const dailyTarget = Number(activity?.today?.reward) > 0 ? Number(activity.today.reward) : 0
+    const claimableToday =
+      !!activity?.ok && !!activity.today && !isClaimed(activity.today) &&
+      (activity.today.status === 3 || /签到|待领|可领|去领/.test(activity.today.button || ""))
+    // 只有上游明确给了「今日奖励总额」才写 used/remaining；否则保持 aside 纯文本，
+    // 不编造 0/100 这种假额度窗口。
+    const dailyNumbers = dailyTarget > 0
+      ? (daily.length ? { used: Math.min(dailyCredit, dailyTarget), remaining: Math.max(0, dailyTarget - dailyCredit) } : claimableToday ? { used: 0, remaining: dailyTarget } : {})
+      : {}
     if (!history.ok) {
       // 读不到 ≠ 没到账。旧代码把失败当空数组，直接写「今日尚未到账」。
       windows.push(aside("每日福利", "流水读不到（无法确认今日是否到账）"))
     } else if (daily.length) {
-      const credit = daily.reduce((n, g) => n + g.amount, 0)
       const at = new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" })
-      windows.push(aside("每日福利", `今日已到账 +${fmt(credit)} 算力（${at}）`))
-    } else if (activity?.ok && activity.today && !isClaimed(activity.today) && (activity.today.status === 3 || /签到|待领|可领|去领/.test(activity.today.button))) {
+      windows.push(aside("每日福利", `今日已到账 +${fmt(dailyCredit)} 算力（${at}）`, "算力", dailyNumbers))
+    } else if (claimableToday) {
       // 2026-12-19 实测 {type:1} 直接领取成功；可领时等宿主/卡片动作领取。
-      windows.push(aside("每日福利", `今日可领 ${activity.today.rewardText || "+" + fmt(activity.today.reward) + " 算力"}，可点卡片「立即签到」或在宿主签到；领取后插件流水复核`))
+      windows.push(aside("每日福利", `今日可领 ${activity.today.rewardText || "+" + fmt(activity.today.reward) + " 算力"}，可点卡片「立即签到」或在宿主签到；领取后插件流水复核`, "算力", dailyNumbers))
     } else {
       windows.push(aside("每日福利", "今日尚未到账"))
     }
@@ -109,6 +119,10 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
     const claimableSlots = (slots || []).filter((s) => isClaimableSlot(s, now))
     if (claimableSlots.length) {
       windows.push(aside("可领奖励", claimableSlots.map((s) => s.title).filter(Boolean).slice(0, 2).join(" / ") || "有可领活动奖励"))
+    }
+    const availableNow = (available || []).filter((s) => s.title && (s.endTime == null || s.endTime > now)).slice(0, 2)
+    if (availableNow.length) {
+      windows.push(aside("活动任务", availableNow.map((s) => s.title).join(" / "), "个"))
     }
 
     if (balance.activity > 0) windows.push(aside("活动算力", `${fmt(balance.activity)} 算力（活动赠送）`))
@@ -133,6 +147,7 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
         else parts.push(`今日「${today.button || "待解锁"}」`)
       }
       if (activity.totalRewardPoints > 0) parts.push(`累计 ${fmt(activity.totalRewardPoints)} 算力`)
+      if (activity.weekly) parts.push(`周奖励「${activity.weekly.button || "查看"}」`)
       if (parts.length) windows.push(aside("签到日历", parts.join(" · "), "天"))
     }
 
@@ -140,7 +155,18 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
       plan: "个人",
       user: String(account?.uid || ""),
       balance: balance.total === null ? "读不到" : `${fmt(balance.total)} ${balance.unit}`,
+      balanceTotal: balance.total === null ? null : Number(balance.total),
       windows,
+      // 供 index.mjs 做动态卡片动作；宿主忽略未知字段。claimed/claimable 均来自
+      // 本次真实流水/日历，读失败时保持 false 而不是猜测。
+      checkin: {
+        claimed: daily.length > 0,
+        claimable: !daily.length && claimableToday,
+        credit: dailyCredit,
+        target: dailyTarget,
+        streak: activity?.ok ? activity.checkinDays : null,
+        weekly: activity?.weekly?.button || null,
+      },
     }
   } catch (e) {
     failed = true

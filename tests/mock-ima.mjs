@@ -43,6 +43,8 @@ export async function startMock(overrides = {}) {
     balance: { balance: "279", display_amount: "279.4", display_activity_amount: "279.4", display_paid_amount: "0", real_balance: "0" },
     grants: [],
     activityRows: [],
+    rewardSlots: [],
+    availableActivities: [],
     qaEvents: [
       ["MESSAGE", { Text: "你好" }],
       ["THINKING", { Message: "想一想", Status: 1 }],
@@ -87,6 +89,12 @@ export async function startMock(overrides = {}) {
 
       case "/cgi-bin/daily_login_activity/get_activity_info":
         return json(res, { code: 0, data: { activities: state.activityRows } })
+
+      case "/cgi-bin/activity_tab/query_res_slots":
+        return json(res, { code: 0, slot_data: state.rewardSlots })
+
+      case "/cgi-bin/activity_tab/get_available_activities":
+        return json(res, { code: 0, activities: state.availableActivities })
 
       case "/cgi-bin/daily_login_activity/check_in": {
         if (state.checkin === "refused") {
