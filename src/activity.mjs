@@ -307,19 +307,30 @@ export const activityGrants = (grants) => grants.filter((g) => /活动|任务|�
 /**
  * 尝试领取每日福利。
  *
- * 实测（2026-12-07，真实账号）：缺 reward_type / reward_type=0 会被 proto 层
- * 拒掉（1005 TYPE_UNSPECIFIED），而**所有合法枚举值（1–20）一律 HTTP 403** ——
- * 服务端只放官方客户端领。所以这里先打标准形状拿明确证据，被 403 时不再
- * 换 body 瞎试，如实说明去客户端点。
+ * 官方页面（2026-12-18 反查 lazy bundle）的真实请求只有一种：
+ *   POST /cgi-bin/daily_login_activity/check_in  {"type":1}
+ *   1=Daily，2=WeeklyBonus。
+ * 返回字段是 camelCase 的 rewardReceived / rewardTotal。旧实现拼的
+ * reward_type / {} / {day} 都不是这个接口的形状，只会白撞写端点。
+ * 服务端若仍回 HTTP 403，说明它只放官方客户端，不再换 body 重放。
  */
 export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) {
-  const day = beijingDay(now)
-  const bodies = [{ reward_type: 3 }, {}, { reward_type: 0 }, { day }]
+  const bodies = [{ type: 1 }]
   const tried = []
   for (const body of bodies) {
     try {
       const env = await postJson(EP.checkIn, body, account, { timeout: 12_000, fetchImpl })
-      const credit = num(env?.reward ?? env?.reward_amount ?? env?.token ?? env?.amount ?? env?.data?.reward ?? env?.data?.amount)
+      const credit = num(
+        env?.rewardReceived ??
+          env?.reward_received ??
+          env?.reward ??
+          env?.reward_amount ??
+          env?.token ??
+          env?.amount ??
+          env?.data?.rewardReceived ??
+          env?.data?.reward ??
+          env?.data?.amount,
+      )
       const msg = String(env?.msg ?? env?.Msg ?? env?.data?.msg ?? "")
       // code 0 不等于「领到了」：ima 对重复签到也回 code 0 +「今日已签到」。
       if (/已签|已领|重复|already/i.test(msg)) {
@@ -348,7 +359,7 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
     } catch (e) {
       tried.push({ body, code: e?.code ?? 0, status: e?.status ?? 0, message: String(e?.message ?? e) })
       if (e instanceof ImaError && (e.auth || e.busy)) throw e
-      // 网络/超时/取消不重放：check_in 不是幂等端点，4 档 body 会变成 4 次领取。
+      // 网络/超时/取消不重放：check_in 不是幂等端点，重放会变成多次领取。
       if (e?.network || e?.timeout || e?.cancelled || e?.retryable) {
         return { ok: false, network: !!e?.network, message: String(e?.message ?? e), tried }
       }

@@ -15,6 +15,7 @@ import { startMock } from "./mock-ima.mjs"
 const TEST_HOME = process.env.MAGPIE_IMA_TEST_HOME || mkdtempSync(join(tmpdir(), "magpie-ima-"))
 process.env.USERPROFILE = TEST_HOME
 process.env.HOME = TEST_HOME
+process.env.LOCALAPPDATA = join(TEST_HOME, "AppData", "Local")
 
 const mock = await startMock()
 process.env.MAGPIE_IMA_HOST = mock.url

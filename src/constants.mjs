@@ -50,17 +50,19 @@ export const EP = {
  */
 export const CLIENT_TYPE = env("MAGPIE_IMA_CLIENT_TYPE") || "256021"
 export const CLIENT_TYPE_WEB = "256053"
-export const CLIENT_VERSION = "5.16.12"
+// 2026-12-18 从本机 2.7.0.5512 客户端的 x-ima-cookie 实测：
+// PLATFORM=H5; CLIENT-TYPE=256021; WEB-VERSION=5.25.17
+export const CLIENT_VERSION = "5.25.17"
 export const WEB_VERSION = "999.999.999"
 
 /** 桌面客户端的 QUA。账号没有自带 IUA 时用它。 */
-export const IMA_APP_VERSION = "2.6.15.5280"
-export const IMA_CHROMIUM_VERSION = "150.0.7871.5469"
+export const IMA_APP_VERSION = env("MAGPIE_IMA_APP_VERSION") || "2.7.0.5512"
+export const IMA_CHROMIUM_VERSION = env("MAGPIE_IMA_CHROMIUM_VERSION") || "150.0.7871.5701"
 
 /** ima 自己要的 UA：Android 客户端的 okhttp。 */
 export const API_UA = "okhttp/4.12.0"
 export const BROWSER_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 IMA/150.0.7871.5701"
 
 /** 业务码。41/600001 = 登录问题；5/51 = 会话问题；3 = 限流忙；1411 = 模型不可用；300104 = Copilot 通道拒绝。 */
 export const AUTH_CODES = new Set([41, 600001])

@@ -16,9 +16,12 @@ import {
   CLIENT_VERSION,
   COPILOT_DENIED_CODE,
   HOST,
+  IMA_APP_VERSION,
+  IMA_CHROMIUM_VERSION,
   NOT_ALLOWED_CODE,
   SESSION_CODES,
 } from "./constants.mjs"
+import { arch, release } from "node:os"
 
 const TIMEOUT = { short: 15_000, normal: 30_000, qa: 10 * 60_000 }
 
@@ -41,10 +44,25 @@ export function bkn(token) {
   return String(h & 0x7fffffff)
 }
 
-/** 账号没有自带 IUA 时的最小 QUA。缺了它整套请求会被当成匿名。 */
+/**
+ * 账号没有自带 IUA 时的桌面 QUA。
+ *
+ * 老版本只拼了 PPVN/PL/COVC，和官方客户端真实 IUA 差很多；服务端做客户端
+ * 身份校验时会把这套请求当匿名。这里按 2.7.0.5512 的真实形状补齐。
+ */
 export function defaultIua() {
+  const override = String(process.env.MAGPIE_IMA_IUA || "").trim()
+  if (override) return override
   const platform = process.platform === "darwin" ? "MAC" : "WIN"
-  return `PR=IMA&PP=com.tencent.imawin&PPVN=${process.env.MAGPIE_IMA_APP_VERSION || "2.6.15.5280"}&PL=${platform}&COVC=150.0.7871.5469&EV=`
+  if (platform !== "WIN") {
+    return `PR=IMA&PP=com.tencent.imawin&PPVN=${IMA_APP_VERSION}&PL=${platform}&COVC=${IMA_CHROMIUM_VERSION}&EV=`
+  }
+  const bn = IMA_APP_VERSION.split(".").pop() || "5512"
+  const osVersion = release() || "10.0.22631"
+  const sysarch = process.arch === "arm64" ? "ARM" : "Intel"
+  const screen = String(process.env.MAGPIE_IMA_SCREEN || "1920*1080")
+  // BT/CH 是 2.7.0.5512 的构建元数据；版本升级时随 PPVN 一起换。
+  return `PR=IMA&PP=com.tencent.imawin&PPVN=${IMA_APP_VERSION}&PL=WIN&COVC=${IMA_CHROMIUM_VERSION}&RL=${screen}&MO=Windows NT&OS=${osVersion}&SYSARCH=${sysarch}&DN=&BC=release&BN=${bn}&BT=1797566723373&CH=bdea6e68f7&DC=1018&EV=`
 }
 
 /** 从一段 cookie 文本里取一个字段。 */

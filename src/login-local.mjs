@@ -12,7 +12,7 @@
 // ⚠ 这里会碰到 token 明文：不打印、不写日志、不进错误消息。
 
 import { execFileSync } from "node:child_process"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, delimiter } from "node:path"
 import { CLIENT_TYPE, CLIENT_VERSION } from "./constants.mjs"
@@ -72,6 +72,56 @@ function extensionVersionOf(prefsPath) {
   return ""
 }
 
+/**
+ * 从本机 profile 的 Sync Data / 扩展 IndexedDB 里读 IMA-Q36。
+ *
+ * 它不是 Preferences 里的 sync.cache_guid：旧实现拿 GUID 当 Q36，服务端
+ * 会把请求当成另一台设备。Q36 在 LevelDB 日志里和当前 UID 相邻，优先取
+ * UID 附近那一个 36 位十六进制串。
+ */
+function nativeQimei36(prefsPath, uid) {
+  const profile = join(prefsPath, "..")
+  const dirs = [
+    join(profile, "Sync Data", "LevelDB"),
+    join(profile, "IndexedDB", "chrome-extension_cninonkgpcmdognjppglnkelbkhlhhee_0.indexeddb.leveldb"),
+  ]
+  const files = []
+  for (const dir of dirs) {
+    try {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        if (!ent.isFile()) continue
+        const p = join(dir, ent.name)
+        try {
+          const st = statSync(p)
+          if (st.size > 0 && st.size < 32 * 1024 * 1024) files.push({ p, mtime: st.mtimeMs })
+        } catch {}
+      }
+    } catch {}
+  }
+  files.sort((a, b) => b.mtime - a.mtime)
+  const want = String(uid || "")
+  for (const { p } of files) {
+    let buf
+    try {
+      buf = readFileSync(p).toString("latin1")
+    } catch {
+      continue
+    }
+    if (want) {
+      let at = buf.indexOf(want)
+      while (at >= 0) {
+        const near = buf.slice(Math.max(0, at - 320), at + 320)
+        const m = near.match(/[0-9a-f]{36}/i)
+        if (m && !/^0+$/.test(m[0])) return m[0]
+        at = buf.indexOf(want, at + want.length)
+      }
+    }
+    const tagged = buf.match(/(?:IMA-Q36|Q36|qimei36)[^0-9a-f]{0,16}([0-9a-f]{36})/i)
+    if (tagged) return tagged[1]
+  }
+  return ""
+}
+
 /** Preferences → 内部账号。 */
 export function accountFromPreferences(prefsPath) {
   const prefs = readJson(prefsPath)
@@ -85,14 +135,7 @@ export function accountFromPreferences(prefsPath) {
     }
   })()
   const secret = JSON.parse(dpapiDecrypt(String(wx.account_secret_encrypted)))
-  const q36 = (() => {
-    const groups = prefs?.sync?.transport_data_per_account
-    if (!groups || typeof groups !== "object") return ""
-    for (const v of Object.values(groups)) {
-      if (v && typeof v === "object" && v["sync.cache_guid"]) return String(v["sync.cache_guid"])
-    }
-    return ""
-  })()
+  const q36 = nativeQimei36(prefsPath, meta.user_id)
   return normalize({
     ...secret,
     uid: meta.user_id,

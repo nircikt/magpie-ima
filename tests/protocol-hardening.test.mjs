@@ -158,6 +158,22 @@ test("签到 code 0 但字段不认识时只发一次写请求，不换 body 重
   assert.equal(result.ambiguous, true)
 })
 
+test("签到使用官方 check_in 的 {type:1} 形状并识别 rewardReceived", async () => {
+  let sent = null
+  const result = await claimDaily(account, {
+    fetchImpl: async (_url, init) => {
+      sent = JSON.parse(String(init?.body || "{}"))
+      return new Response(JSON.stringify({ code: 0, msg: "ok", type: 1, rewardReceived: 50, rewardTotal: 100 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    },
+  })
+  assert.deepEqual(sent, { type: 1 })
+  assert.equal(result.ok, true)
+  assert.equal(result.credit, 50)
+})
+
 test("网络故障在对话入口映射 503 kept，而不是 502", async () => {
   const plugin = await ImaPlugin({}, {
     fetch: async () => {

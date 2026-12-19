@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 1.0.23 — 2026-12-19
+
+- **签到请求改成官方真实形状**：反查 `copilot-token-daily-checkin` 的 lazy bundle，`check_in` 只有一个 body：`{"type":1}`（1=Daily，2=WeeklyBonus），返回字段是 `rewardReceived` / `rewardTotal`。旧实现按 `reward_type` 拼了 4 档 body，都不是这个接口的形状，只会白撞非幂等写端点；现在只发一次官方形状，并识别 `rewardReceived`。
+- **本机导入补上真实 IMA-Q36**：旧实现把 `sync.cache_guid` 当 Q36，服务端会当成另一台设备。现在从 profile 的 `Sync Data/LevelDB` / 扩展 IndexedDB 日志里按当前 UID 邻域提取 36 位 Q36；实测得到本机客户端的真实值。
+- **客户端指纹同步 2.7.0.5512**：`CLIENT_VERSION=5.25.17`、`APP=2.7.0.5512`、`Chromium=150.0.7871.5701`，默认 IUA 补齐 `RL/MO/OS/SYSARCH/BC/BN/BT/CH/DC` 等字段；`BROWSER_UA` 带 `IMA/150.0.7871.5701`。
+- **测试环境隔离**：doctor/e2e 把 `LOCALAPPDATA` 也指向临时 HOME，避免机器上真实 ima 客户端让「没有登录态」用例失败。全量 180/180，check 27/27。
+- 仍保留 403 事实：用官方 body、真实 Q36/IUA、traceparent、原生/网页两套 cookie（256005/256021）直连 `check_in` 仍是 HTTP 403 + tRPC 20002；服务端只放官方客户端点按。插件不伪装成功，回 `action_required` 并提示去客户端签到，次日从流水复核。
+
 ## 1.0.22 — 2026-12-18
 
 - **修复宿主开关被当成数值（1.0.21 装机后免费模型首字即断）**：magpie 0.1.6649 的 provider options 是 `true/false` 开关，`magpie.option("ima","bodyIdleMs")` 返回 `true` 时旧 `numOption` 算成 `Number(true)=1`，看门狗 1ms 就报「ima 回答中断：0s 没有新内容」。现在 `true` 回声明默认值、`false` 回 0/禁用、空串回默认；`bodyIdleMs` 不再用 `||45000` 吞掉显式 0。新增宿主开关回归，全量 179/179，check 27/27。
