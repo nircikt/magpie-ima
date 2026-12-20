@@ -11,18 +11,30 @@ permissions:
 
 jobs:
   test:
-    name: Node ${{ matrix.node-version }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         node-version: ['20.x', '22.x', '24.x']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      # Windows npm runs scripts through cmd.exe, which does not expand
+      # `tests/*.test.mjs`, and Node 20's test runner does not expand globs
+      # either. Let Git Bash expand the file list on Windows; keep `npm test`
+      # on Linux. `node scripts/check.mjs` is shell-independent on both.
       - name: Run tests
-        run: npm test --silent
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            node --test tests/*.test.mjs
+          else
+            npm test --silent
+          fi
       - name: Run repository checks
         run: node scripts/check.mjs

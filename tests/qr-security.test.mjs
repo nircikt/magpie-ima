@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { request } from "node:http"
 
-import { startQrLogin } from "../src/login-qr.mjs"
+import { exchangeLogin, startQr, startQrLogin } from "../src/login-qr.mjs"
 
 const png = Buffer.from("89504e470d0a1a0a", "hex")
 
@@ -62,4 +62,22 @@ test("扫码页刷新动作拒绝跨源 Origin", async () => {
   } finally {
     session.close()
   }
+})
+
+test("二维码申请网络超时给出明确错误，不裸露 AbortError", async () => {
+  await assert.rejects(
+    () => startQr({ fetchImpl: async () => { throw new DOMException("aborted", "TimeoutError") } }),
+    /二维码申请超时/,
+  )
+})
+
+test("扫码换 token：HTML/非 JSON 与 HTTP 502 分别报可读错误", async () => {
+  await assert.rejects(
+    () => exchangeLogin("code", "q36", { fetchImpl: async () => new Response("<html>proxy error</html>", { status: 200, headers: { "content-type": "text/html" } }) }),
+    /非 JSON 响应/,
+  )
+  await assert.rejects(
+    () => exchangeLogin("code", "q36", { fetchImpl: async () => new Response('{"code":41,"msg":"expired"}', { status: 502, headers: { "content-type": "application/json" } }) }),
+    /HTTP 502/,
+  )
 })

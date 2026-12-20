@@ -3,6 +3,10 @@
 // 用法：
 //   node scripts/doctor.mjs              只读体检
 //   node scripts/doctor.mjs --checkin    顺带真的去领一次每日福利
+//   node scripts/doctor.mjs --probe-checkin  显式探针：用当前账号调一次 claimDaily，只打印分类，不写文件
+//   node scripts/doctor.mjs --refresh-models 强制刷新一次模型目录并打印条数，不写文件
+//   node scripts/doctor.mjs --explain-checkin 只读解释签到判定链
+//   node scripts/doctor.mjs --fix-checkin-state 按今日流水把宿主签到状态修为 done（写前备份）
 //   node scripts/doctor.mjs --json       机读输出
 //
 // 既是命令行入口也是可导入的模块：main() 返回退出码，
@@ -21,8 +25,9 @@ const { HOST, PROVIDER } = await import("../src/constants.mjs")
 const { recordOf, beijingDay, normalize } = await import("../src/account.mjs")
 const { localCandidates, importLocalLogin } = await import("../src/login-local.mjs")
 const { readModels } = await import("../src/endpoints.mjs")
-const { readBalance, readActivity, readHistory, todayGrants, dailyGrants, clearActivityCache } = await import("../src/activity.mjs")
+const { readBalance, readActivity, readHistory, todayGrants, dailyGrants, clearActivityCache, claimDaily } = await import("../src/activity.mjs")
 const { ImaPlugin } = await import("../index.mjs")
+const { redactError } = await import("../src/errors.mjs")
 
 const mask = (s) => {
   const v = String(s ?? "")
@@ -73,12 +78,23 @@ function fixCheckinState(account, grants, add, sub) {
     const j = JSON.parse(raw)
     const candidates = Object.keys(j).filter((k) => k.startsWith(`${PROVIDER}|`))
     const uid = String(account?.uid || "")
-    const key =
-      candidates.find((k) => uid && k === `${PROVIDER}|${uid}`) ||
-      candidates.find((k) => uid && k.includes(uid)) ||
-      candidates.find((k) => k === `${PROVIDER}|${PROVIDER}`) ||
-      candidates[0] ||
-      `${PROVIDER}|${PROVIDER}`
+    // 目标键优先级：当前 uid 精确匹配 > 唯一包含 uid 的键 > 唯一候选 > 新建默认键。
+    // 多个候选且没有 uid 匹配时宁可不改，也不能把别的账号的状态覆盖掉。
+    const exact = uid ? candidates.find((k) => k === `${PROVIDER}|${uid}`) : ""
+    const byUid = uid ? candidates.filter((k) => k.includes(uid)) : []
+    let key = ""
+    if (exact) key = exact
+    else if (byUid.length === 1) key = byUid[0]
+    else if (candidates.length === 1) key = candidates[0]
+    else if (candidates.length === 0) key = `${PROVIDER}|${PROVIDER}`
+    else {
+      add(
+        "修复签到状态",
+        false,
+        `plugin-checkin.json 里有 ${candidates.length} 个候选键（${candidates.join(", ")}），当前账号 uid=${uid || "(无)"} 没有唯一匹配；拒绝修改，请人工确认后再处理`,
+      )
+      return false
+    }
     const prev = j[key]
     const credit = daily.reduce((n, g) => n + g.amount, 0)
     const next = {
@@ -105,7 +121,7 @@ function fixCheckinState(account, grants, add, sub) {
     try {
       if (tmp) unlinkSync(tmp)
     } catch {}
-    add("修复签到状态", false, String(e?.message ?? e))
+    add("修复签到状态", false, redactError(e, 160))
     return false
   }
 }
@@ -138,6 +154,8 @@ const probeTcp = (target, timeoutMs = 2500) =>
 export async function main({ argv = [], write = (s) => process.stdout.write(s), exit = (n) => n } = {}) {
   const asJson = argv.includes("--json")
   const doCheckin = argv.includes("--checkin")
+  const doProbeCheckin = argv.includes("--probe-checkin")
+  const doRefreshModels = argv.includes("--refresh-models")
   const doFixCheckinState = argv.includes("--fix-checkin-state")
   const doExplainCheckin = argv.includes("--explain-checkin")
   const say = (s) => write(asJson ? "" : s + "\n")
@@ -191,7 +209,7 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
       from = String(seedAccount.source || "seed").split(":")[0]
     }
   } catch (e) {
-    add("读登录态", false, String(e?.message ?? e))
+    add("读登录态", false, redactError(e, 160))
   }
 
   if (!account) {
@@ -217,6 +235,16 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
   if (!account.cookie) add("cookie", null, "没有原始 cookie，按字段现拼（正常）")
   else add("cookie", true, `${account.cookie.split(";").length} 个字段`)
 
+  // ②b 显式刷新一次模型目录（readModels 无缓存，force:true 仅是明确语义；只读请求，不写文件）
+  if (doRefreshModels) {
+    try {
+      const rows = await readModels(account, {}, { force: true })
+      add("刷新目录", true, `force:true · 免费目录 ${rows.length} 条`)
+    } catch (e) {
+      add("刷新目录", false, redactError(e, 160))
+    }
+  }
+
   // ③ 目录
   let kbCount = 0
   let copilotCount = 0
@@ -225,14 +253,14 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     kbCount = kb.length
     add("免费目录", kb.length > 0, `${kb.length} 条`)
   } catch (e) {
-    add("免费目录", false, String(e?.message ?? e))
+    add("免费目录", false, redactError(e, 160))
   }
   try {
     const copilot = await readModels(account, { scene: 1 })
     copilotCount = copilot.length
     add("Copilot 目录", copilot.length > 0, `${copilot.length} 条`)
   } catch (e) {
-    add("Copilot 目录", null, String(e?.message ?? e))
+    add("Copilot 目录", null, redactError(e, 160))
   }
 
   // ④ 额度
@@ -240,7 +268,7 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     const b = await readBalance(account)
     add("算力", true, `总额 ${b.total}（活动 ${b.activity} / 付费 ${b.paid}）`)
   } catch (e) {
-    add("算力", false, String(e?.message ?? e))
+    add("算力", false, redactError(e, 160))
   }
 
   // ⑤ 活动与流水
@@ -250,7 +278,7 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     clearActivityCache()
     const act = await readActivity(account, { force: doExplainCheckin })
     activityState = act
-    if (!act.ok) add("活动日历", false, act.error)
+    if (!act.ok) add("活动日历", false, redactError(act.error, 160))
     else
       add(
         "活动日历",
@@ -258,7 +286,7 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
         `${act.days.length} 天 · 可领 ${act.claimable.length} · 已领 ${act.claimed.length}${act.today ? ` · 今天「${act.today.button || "无按钮"}」` : ""}`,
       )
   } catch (e) {
-    add("活动日历", false, String(e?.message ?? e))
+    add("活动日历", false, redactError(e, 160))
   }
 
   try {
@@ -268,10 +296,19 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     add("今日流水", true, `${grants.length} 笔${daily.length ? `，其中每日福利 ${daily.reduce((n, g) => n + g.amount, 0)} 算力` : "，暂时没有每日福利"}`)
     for (const g of grants.slice(0, 5)) sub(`${g.title} +${g.amount}`)
   } catch (e) {
-    add("今日流水", false, String(e?.message ?? e))
+    add("今日流水", false, redactError(e, 160))
   }
 
-  if (doFixCheckinState) fixCheckinState(account, todayGrantRows, add, sub)
+  if (doFixCheckinState) {
+    const fixed = fixCheckinState(account, todayGrantRows, add, sub)
+    if (fixed) {
+      add(
+        "修复提醒",
+        null,
+        "⚠ 警告：正在运行的 magpie 宿主可能仍持有旧的内存状态；请重新运行 doctor 复核，或重启 magpie 宿主后再确认。",
+      )
+    }
+  }
 
   if (doExplainCheckin) {
     const daily = dailyGrants(todayGrantRows)
@@ -287,6 +324,39 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
     sub(`⑤ 判定：${daily.length ? "done（流水实证，不依赖宿主旧状态）" : activityState?.ok ? "可领/已领以日历与宿主 checkin 结果为准" : "读取不到签到状态"}`)
   }
 
+  // 显式探针：只有 --probe-checkin 才发这一次领取请求；不写 plugin-checkin.json 等任何文件。
+  if (doProbeCheckin) {
+    const probeAccount = host || account
+    try {
+      const claim = await claimDaily(probeAccount)
+      const kind = claim?.ok
+        ? "claimed"
+        : claim?.already
+          ? "already"
+          : claim?.refused
+            ? "refused"
+            : claim?.network
+              ? "network"
+              : claim?.ambiguous
+                ? "ambiguous"
+                : "failed"
+      const okFlag = kind === "claimed" || kind === "already" ? true : kind === "refused" || kind === "failed" ? false : null
+      const detail = [
+        `分类=${kind}`,
+        `账号=${host ? "magpie 宿主" : from}`,
+        claim?.code ? `code=${claim.code}` : "",
+        Number(claim?.credit) > 0 ? `credit=${claim.credit}` : "",
+        claim?.message ? redactError(String(claim.message).replace(/\s+/g, " "), 160) : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+      add("签到探针", okFlag, detail)
+    } catch (e) {
+      const kind = e?.refused ? "refused" : e?.network || e?.timeout || e?.busy || e?.retryable ? "network" : "failed"
+      add("签到探针", false, `分类=${kind} · ${redactError(e, 160)}`)
+    }
+  }
+
   // ⑥ 插件自己怎么答（顺带验证 usage 钩子形状）
   try {
     const plugin = await ImaPlugin({ client: { app: { log: () => {} } }, magpie: { option: () => undefined } })
@@ -296,13 +366,13 @@ export async function main({ argv = [], write = (s) => process.stdout.write(s), 
 
     if (doCheckin) {
       const r = await plugin.auth.checkin(async () => recordOf(account), { id: PROVIDER })
-      add("签到（实跑）", r.outcome === "claimed" || r.outcome === "done", `${r.outcome} · ${r.message}`)
+      add("签到（实跑）", r.outcome === "claimed" || r.outcome === "done", `${r.outcome} · ${redactError(r.message, 160)}`)
       // 签到可能触发 token 轮换；不要把 doctor 启动时的旧 account 再写回种子。
     } else {
       add("签到（只读）", null, "加 --checkin 才会真的去领")
     }
   } catch (e) {
-    add("插件钩子", false, String(e?.message ?? e))
+    add("插件钩子", false, redactError(e, 160))
   }
 
   if (asJson) sayJson(report)

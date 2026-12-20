@@ -9,15 +9,18 @@
 //   1. working tree clean
 //   2. HEAD == the tag's commit                 (tag points at the real code)
 //   3. package.json version == tag minus "v"    (no version drift)
-//   4. GitHub Release exists and is not a draft
-//   5. the Release tag commit == local HEAD     (Release built from that code)
-//   6. magpie has the plugin registered, on, and every declared provider switched on
+//   4. README.en.md exists in the repo and is listed in package.json "files"
+//   5. GitHub Release exists and is not a draft
+//   6. the Release tag commit == local HEAD     (Release built from that code)
+//   7. magpie has the plugin registered, on, and every declared provider switched on
 //      (trap #6: plugin on != provider on; provider off means every request 404s)
-//   7. the registered spec resolves to this version (local path or github sha)
+//   8. the registered spec is this package exactly (github:owner/<repo># or
+//      "(<pkg.name> ...") and resolves to this version: a commit sha must be a
+//      prefix of HEAD; a tag spec #vX.Y.Z must exist locally and point at HEAD
 // Exit 0 only when every check passes.
 
 import { execFileSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
 const [repoDir, tag, specNeedle] = process.argv.slice(2)
@@ -52,7 +55,17 @@ const pkg = JSON.parse(readFileSync(join(repoDir, "package.json"), "utf8"))
 const want = tag.replace(/^v/, "")
 check(pkg.version === want, `package.json ${pkg.version} == ${want}`)
 
-console.log("== 4/5. GitHub Release ==")
+console.log("== 4. README.en.md ==")
+const readmeEn = join(repoDir, "README.en.md")
+let readmeEnExists = false
+try { readmeEnExists = statSync(readmeEn).isFile() } catch {}
+if (readmeEnExists) ok("README.en.md exists in repo")
+else bad("README.en.md missing from repo: " + readmeEn)
+const shippedFiles = Array.isArray(pkg.files) ? pkg.files : []
+if (shippedFiles.includes("README.en.md")) ok('package.json "files" includes README.en.md')
+else bad('package.json "files" does not include README.en.md')
+
+console.log("== 5/6. GitHub Release ==")
 let remote = ""
 try { remote = git("config", "--get", "remote.origin.url") } catch { bad("remote.origin missing") }
 const slug = (remote.match(/github\.com[:/]([^/]+\/[^/.]+)/) || [])[1]
@@ -76,13 +89,25 @@ if (rel) {
 }
 }
 
-console.log("== 6/7. magpie install ==")
+console.log("== 7/8. magpie install ==")
 try {
   const list = sh("magpie", ["plugin", "list"])
   const lines = list.split(/\r?\n/)
-  const needle = specNeedle || (slug ? slug.split("/")[1] : pkg.name)
-  const idx = lines.findIndex((l) => l.includes(needle) && !l.includes("keepalive"))
-  if (idx < 0) bad("plugin not registered: " + needle)
+  // Match the package exactly: `magpie-ima` must not match `magpie-image`.
+  // A github spec is `github:<owner>/<repo>#<ref>`; a local path spec ends
+  // with `(<pkg.name> <version>)`.
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const repoName = (slug ? slug.split("/")[1] : "") || pkg.name
+  const githubSpec = new RegExp(`github:[^/\\s]+/${esc(repoName)}#`)
+  const specLabel = specNeedle
+    ? `spec containing "${specNeedle}"`
+    : `github spec github:<owner>/${repoName}# or "(${pkg.name} "`
+  const idx = lines.findIndex((l) => {
+    if (!l || l.includes("keepalive")) return false
+    if (specNeedle) return l.includes(specNeedle)
+    return githubSpec.test(l) || l.includes(`(${pkg.name} `)
+  })
+  if (idx < 0) bad("plugin not registered: no magpie plugin list line matches " + specLabel)
   else {
     const line = lines[idx]
     check(/\bon\b/.test(line), "registered and on: " + line.trim())
@@ -97,8 +122,18 @@ try {
       const installedHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: spec, encoding: "utf8" }).trim()
       check(installedHead === head, "installed tree == released commit")
     } else {
-      const sha = (spec.match(/#([0-9a-f]{7,40})/) || [])[1]
-      check(!!sha && head.startsWith(sha), `github spec sha ${sha} matches HEAD`)
+      const ref = (spec.match(/#([^#\s]+)\s*$/) || [])[1] || ""
+      const lowerRef = ref.toLowerCase()
+      if (/^[0-9a-f]{7,40}$/.test(lowerRef)) {
+        check(head.startsWith(lowerRef), `github spec sha ${lowerRef} matches HEAD ${head.slice(0, 7)}`)
+      } else if (/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(ref)) {
+        check(ref.slice(1) === want, `github spec tag ${ref} == expected v${want}`)
+        let tagCommit = ""
+        try { tagCommit = git("rev-list", "-n1", ref) } catch { bad(`github spec tag ${ref} not found locally in ${repoDir}`) }
+        if (tagCommit) check(tagCommit === head, `github spec tag ${ref} resolves to ${tagCommit.slice(0, 7)} == HEAD ${head.slice(0, 7)}`)
+      } else {
+        bad(`github spec must pin a commit sha or a #vX.Y.Z tag: ${spec}`)
+      }
       const pj = join(process.env.USERPROFILE || process.env.HOME, ".config", "magpie", "plugins", "node_modules", pkg.name, "package.json")
       try {
         const installed = JSON.parse(readFileSync(pj, "utf8"))

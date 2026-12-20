@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 1.0.26 — 2026-12-20
+
+- **结构化错误与脱敏**：新增 `src/errors.mjs`（17 个冻结稳定码、`errorPayload` / `redactError` / `pluginCodeFor`）。HTTP 与流中 SSE 错误帧统一带 `plugin_code` / `upstream_code` / `retryable` / 可选 `stage`，消息先脱敏；chat 上游路径透传 `ImaError.retryable`。600001 按文案区分登录失效与瞬态繁忙（繁忙→`IMA_RATE_LIMITED`，不再误标 `IMA_AUTH_EXPIRED`）。脱敏补裸 `refresh` / `access` / `uid` / `q36` / `guid` 与 `IMA-UID/Q36/GUID/IUA/TOKEN/REFRESH-TOKEN` cookie 字段；JSON 内带引号的 cookie 值脱敏后保留引号仍是合法 JSON；空消息回落默认文案，布尔值不当数字业务码。
+- **签到判定与冷却**：`claimDaily` 的「今日已签到/已领取」文案带失败/无法等否定词时不再误判 already；业务码 1005 直接 `ambiguous:true` 交流水复核，不再当形状错误重放写请求；日历 `claimedToday` 即使流水暂未到账也回 `done`。手点「立即签到」与宿主定时 checkin 共用 `claiming` memo 和 `claimingInflight`：无论谁先发起并发只写一次，403 后手点也遵守 30 分钟冷却；重新扫码/粘贴/导入成功清除该账号旧 refused memo；热重载按判据版本同时清 `claiming` 与 `claimingInflight`。
+- **宿主多账号读取**：`hostAccountFor` 遍历 `plugin-auth.json` 的 `ima` / `ima#<uid>` 族键并按 uid 匹配（优先未过期票），本机导入/doctor 不再漏掉同 UID 的已验证宿主登录态。
+- **卡片动作与目录刷新**：可领且需 Copilot 健康检查时让位「重新导入本机登录」，保证「立即签到」与「打开福利页」不被 4 个动作上限截掉；`refresh-models` 经 `ensureCatalog(force:true)` 强制重读并写回目录缓存。
+- **输出脱敏**：`summarizeCheckin` / `claimDaily` / doctor 探针与活动错误、refresh 抛错、粘贴登录失败消息统一走 `redactError`。
+- **测试**：新增 `tests/errors.test.mjs`、`tests/concurrency.test.mjs`、`tests/triage.test.mjs` 等回归（busy 600001、recordOf/查询串/裸 cookie 脱敏、claim-now 双向并发与 403 冷却、claimedToday、多账号宿主读取）。全量 257/257，`check` 27/27。
+
 ## 1.0.25 — 2026-12-19
 
 - **本机导入修复**：过期 token 先用 refresh 续期再验证，失败才报失效；同 UID 的 magpie 宿主有效登录态会复用已验证的 `IMA-Q36`/`IMA-IUA`/原始 `x-ima-cookie`，只替换成新导入的 token；没有宿主指纹时补默认 IUA 并保存完整 cookie。新增 `mergeFingerprint` 与导入失败分类（profile 未登录 / token 过期无 refresh / refresh 失效 / Q36 或 IUA 缺失 / 指纹不匹配 / 网络抖动）。

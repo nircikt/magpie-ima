@@ -9,8 +9,9 @@
 
 import { USAGE_FAIL_TTL_MS, USAGE_TTL_MS } from "./constants.mjs"
 import { beijingDay } from "./account.mjs"
-import { activityGrants, dailyGrants, isClaimed, isClaimableSlot, readActivity, readAvailableActivities, readBalance, readHistory, readRewardSlots, todayGrants } from "./activity.mjs"
+import { activityGrants, dailyGrants, isClaimableSlot, readActivity, readAvailableActivities, readBalance, readHistory, readRewardSlots, todayGrants } from "./activity.mjs"
 import { accountCacheKey, accountIdentity } from "./identity.mjs"
+import { redactError } from "./errors.mjs"
 
 // 跨热重载共享：插件重载会重新 import 本文件，但同一账号的额度仍在缓存里；
 // inflight 把「四个面板同时问」合并成一份上游请求（4 个端点 = 4 次，不是 16 次）。
@@ -50,9 +51,10 @@ function raceWithSignal(promise, signal) {
 }
 
 function aside(name, display, unit = "算力", extra = {}) {
-  // 厂商没报 used 就省略（宿主转 null、路由不读）；填 0 会被当「已用尽」。
-  // aside:true 只作信息展示，不参与路由打分。
-  return { name, aside: true, display, unit, ...extra }
+  // aside:true 只作信息展示，不参与路由打分。上游没有报「已用/剩余」，
+  // 所以任何 aside 窗口都不带 used/remaining：不编造额度数字。
+  const { used: _used, remaining: _remaining, ...rest } = extra ?? {}
+  return { name, aside: true, display, unit, ...rest }
 }
 
 /**
@@ -92,28 +94,35 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
     }
 
     const windows = []
+    const historyOk = history.ok
+    const activityOk = !!activity?.ok
     const daily = dailyGrants(grants)
     const dailyCredit = daily.reduce((n, g) => n + g.amount, 0)
     const dailyTarget = Number(activity?.today?.reward) > 0 ? Number(activity.today.reward) : 0
-    const claimableToday =
-      !!activity?.ok && !!activity.today && !isClaimed(activity.today) &&
-      (activity.today.status === 3 || /签到|待领|可领|去领/.test(activity.today.button || ""))
-    // 只有上游明确给了「今日奖励总额」才写 used/remaining；否则保持 aside 纯文本，
-    // 不编造 0/100 这种假额度窗口。
-    const dailyNumbers = dailyTarget > 0
-      ? (daily.length ? { used: Math.min(dailyCredit, dailyTarget), remaining: Math.max(0, dailyTarget - dailyCredit) } : claimableToday ? { used: 0, remaining: dailyTarget } : {})
-      : {}
-    if (!history.ok) {
+    const claimedByDaily = daily.length > 0
+    const claimedByActivity = activityOk && activity.claimedToday === true
+    const claimed = claimedByDaily || claimedByActivity
+    // 可领必须两路证据都读成功：流水确认今日没有到账，日历明确说今天可领。
+    // 任一读取失败都只是「不知道」，不能推断成可领。
+    const claimableToday = !claimed && historyOk && activityOk && activity.claimableToday === true
+    const unknown = !historyOk || !activityOk
+    if (!historyOk) {
       // 读不到 ≠ 没到账。旧代码把失败当空数组，直接写「今日尚未到账」。
       windows.push(aside("每日福利", "流水读不到（无法确认今日是否到账）"))
     } else if (daily.length) {
       const at = new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Shanghai" })
-      windows.push(aside("每日福利", `今日已到账 +${fmt(dailyCredit)} 算力（${at}）`, "算力", dailyNumbers))
+      windows.push(aside("每日福利", `今日已到账 +${fmt(dailyCredit)} 算力（${at}）`))
     } else if (claimableToday) {
       // 2026-12-19 实测 {type:1} 直接领取成功；可领时等宿主/卡片动作领取。
-      windows.push(aside("每日福利", `今日可领 ${activity.today.rewardText || "+" + fmt(activity.today.reward) + " 算力"}，可点卡片「立即签到」或在宿主签到；领取后插件流水复核`, "算力", dailyNumbers))
+      const rewardLabel = activity.today?.rewardText || (dailyTarget > 0 ? `+${fmt(dailyTarget)} 算力` : "每日福利")
+      windows.push(aside("每日福利", `今日可领 ${rewardLabel}，可点卡片「立即签到」或在宿主签到；领取后插件流水复核`))
+    } else if (claimedByActivity) {
+      // 日历说已领，但流水里没有今天的到账记录：不能说「已到账」。
+      windows.push(aside("每日福利", "今日未到账（日历显示今日已领，流水里还没有到账记录）"))
+    } else if (!activityOk) {
+      windows.push(aside("每日福利", "今日未到账（签到日历读不到，无法确认是否可领）"))
     } else {
-      windows.push(aside("每日福利", "今日尚未到账"))
+      windows.push(aside("每日福利", "今日未到账"))
     }
 
     const claimableSlots = (slots || []).filter((s) => isClaimableSlot(s, now))
@@ -135,22 +144,36 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
       windows.push(aside("今日活动奖励", `+${fmt(gained)} 算力 · ${rewards.map((r) => r.title).slice(0, 2).join(" / ")}`))
     }
 
-    if (activity?.ok && activity.days.length) {
+    if (activityOk && activity.days.length) {
       // 真实日历（实测字段）：checkin_days = 已连签天数，today.button 直接是客户端会做的事。
       // 缺失时不要写「已签 0 天」——那是把「不知道」说成事实。
       const parts = []
       if (activity.checkinDays !== null) parts.push(`已签 ${fmt(activity.checkinDays)} 天`)
       const today = activity.today
-      if (today) {
-        if (isClaimed(today)) parts.push(`今日已领${today.reward ? ` ${today.rewardText || "+" + fmt(today.reward) + " 算力"}` : ""}`)
-        else if (today.status === 3 || /签到|待领|可领|去领/.test(today.button)) parts.push(`今日可领${today.rewardText ? ` ${today.rewardText}` : ""}`)
-        else parts.push(`今日「${today.button || "待解锁"}」`)
+      if (activity.claimedToday) {
+        parts.push(`今日已领${today?.reward ? ` ${today.rewardText || "+" + fmt(today.reward) + " 算力"}` : ""}`)
+      } else if (activity.claimableToday && today) {
+        parts.push(`今日可领${today.rewardText ? ` ${today.rewardText}` : ""}`)
+      } else if (today) {
+        parts.push(`今日「${today.button || "待解锁"}」`)
       }
       if (activity.totalRewardPoints > 0) parts.push(`累计 ${fmt(activity.totalRewardPoints)} 算力`)
       if (activity.weekly) parts.push(`周奖励「${activity.weekly.button || "查看"}」`)
       if (parts.length) windows.push(aside("签到日历", parts.join(" · "), "天"))
     }
 
+    const checkinSource =
+      claimedByDaily && claimedByActivity
+        ? "daily+activity"
+        : claimedByDaily
+          ? "daily"
+          : claimedByActivity
+            ? "activity"
+            : claimableToday
+              ? "activity"
+              : unknown
+                ? "unknown"
+                : "none"
     value = {
       plan: "个人",
       user: String(account?.uid || ""),
@@ -158,20 +181,22 @@ export async function readUsage(account, { now = Date.now(), fetchImpl, fetcher,
       balanceTotal: balance.total === null ? null : Number(balance.total),
       windows,
       // 供 index.mjs 做动态卡片动作；宿主忽略未知字段。claimed/claimable 均来自
-      // 本次真实流水/日历，读失败时保持 false 而不是猜测。
+      // 本次真实流水/日历，读失败时保持 false 而不是猜测；unknown 表示有一路没读到。
       checkin: {
-        claimed: daily.length > 0,
-        claimable: !daily.length && claimableToday,
+        claimed,
+        claimable: claimableToday,
+        unknown,
+        source: checkinSource,
         credit: dailyCredit,
         target: dailyTarget,
-        streak: activity?.ok ? activity.checkinDays : null,
-        weekly: activity?.weekly?.button || null,
+        streak: activityOk ? activity.checkinDays : null,
+        weekly: activityOk ? activity.weekly?.button || null : null,
       },
     }
   } catch (e) {
     failed = true
     value = {
-      error: String(e?.message ?? e).slice(0, 240),
+      error: redactError(e, 240),
       windows: [],
       signIn: e?.auth ? "expired" : "kept",
     }

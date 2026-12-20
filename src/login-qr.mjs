@@ -45,19 +45,29 @@ export async function startQr({ host = HOST, fetchImpl } = {}) {
     state,
   }).toString()
 
-  const res = await doFetch(u, {
-    headers: { "User-Agent": BROWSER_UA, Referer: host + "/", Accept: "*/*" },
-    signal: timed(15_000),
-  })
+  let res
+  try {
+    res = await doFetch(u, {
+      headers: { "User-Agent": BROWSER_UA, Referer: host + "/", Accept: "*/*" },
+      signal: timed(15_000),
+    })
+  } catch (e) {
+    throw new Error(/timeout|abort/i.test(String(e?.name ?? e?.message ?? e)) ? "微信二维码申请超时，请检查代理后重试" : "微信二维码申请网络失败，请检查代理后重试")
+  }
   if (!res.ok) throw new Error(`微信二维码申请失败（HTTP ${res.status}）`)
   const html = await res.text()
   const uuid = /(?:uuid=|connect\/qrcode\/)([A-Za-z0-9_-]+)/.exec(html)?.[1]
   if (!uuid) throw new Error("微信没有返回可用二维码，请重试")
 
-  const img = await doFetch(`https://open.weixin.qq.com/connect/qrcode/${uuid}`, {
-    headers: { "User-Agent": BROWSER_UA, Referer: host + "/", Accept: "*/*" },
-    signal: timed(15_000),
-  })
+  let img
+  try {
+    img = await doFetch(`https://open.weixin.qq.com/connect/qrcode/${uuid}`, {
+      headers: { "User-Agent": BROWSER_UA, Referer: host + "/", Accept: "*/*" },
+      signal: timed(15_000),
+    })
+  } catch (e) {
+    throw new Error(/timeout|abort/i.test(String(e?.name ?? e?.message ?? e)) ? "二维码图片加载超时" : "二维码图片加载网络失败")
+  }
   const ct = img.headers.get("content-type") || ""
   if (!img.ok || !ct.startsWith("image/")) throw new Error("二维码图片加载失败")
   const qr = `data:${ct};base64,${Buffer.from(await img.arrayBuffer()).toString("base64")}`
@@ -99,20 +109,32 @@ export async function exchangeLogin(code, qimei, { host = HOST, fetchImpl } = {}
     code,
     auth_appid: WX_APPID,
   }
-  const res = await doFetch(`${host}/cgi-bin/auth_login/login`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      Accept: "application/json, text/plain, */*",
-      "User-Agent": BROWSER_UA,
-      Origin: host,
-      Referer: host + "/",
-      from_browser_ima: "1",
-    },
-    body: JSON.stringify(body),
-    signal: timed(30_000),
-  })
-  const j = await res.json().catch(() => ({}))
+  let res
+  try {
+    res = await doFetch(`${host}/cgi-bin/auth_login/login`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        Accept: "application/json, text/plain, */*",
+        "User-Agent": BROWSER_UA,
+        Origin: host,
+        Referer: host + "/",
+        from_browser_ima: "1",
+      },
+      body: JSON.stringify(body),
+      signal: timed(30_000),
+    })
+  } catch (e) {
+    throw new Error(/timeout|abort/i.test(String(e?.name ?? e?.message ?? e)) ? "ima 扫码登录超时，请重试" : "ima 扫码登录网络失败，请检查代理后重试")
+  }
+  const text = await res.text()
+  let j = {}
+  try {
+    j = text ? JSON.parse(text) : {}
+  } catch {
+    throw new Error(`ima 扫码登录返回了非 JSON 响应（HTTP ${res.status}）`)
+  }
+  if (!res.ok) throw new Error(`ima 扫码登录失败（HTTP ${res.status}${j?.msg ? `：${j.msg}` : ""}）`)
   if (Number(j?.code) !== 0) {
     throw new Error(`ima 不接受这次扫码登录：code=${j?.code ?? "?"} ${j?.msg ?? ""}`.trim())
   }

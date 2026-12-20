@@ -153,7 +153,12 @@ test("--fix-checkin-state：有今日流水才备份并修成 done，清掉 unti
   assert.equal(next.refused, undefined)
   assert.equal(next.code, undefined)
   assert.match(next.msg, /每日登录福利 \+50/)
-  assert.equal(readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-")).length, 1)
+  const backups = readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-"))
+  assert.equal(backups.length, 1)
+  assert.match(backups[0], /^plugin-checkin\.json\.bak-\d{14}-[0-9a-f]{8}$/)
+  assert.match(out, /magpie 宿主可能仍持有旧的内存状态/)
+  assert.match(out, /重新运行 doctor 复核/)
+  assert.match(out, /重启 magpie 宿主/)
 })
 
 test("--fix-checkin-state：今日没有每日福利流水时不覆盖旧状态", async () => {
@@ -190,4 +195,107 @@ test("--explain-checkin：打印判定链和宿主旧状态，不泄露 token", 
   assert.ok(!out.includes("tok-doctor"))
   assert.ok(!out.includes("ref-doctor"))
   assert.ok(existsSync(file))
+})
+
+test("--fix-checkin-state：多个候选时按当前 uid 精确选 key，不动其他账号，备份名带随机后缀", async () => {
+  writeSeed({ uid: "u-doctor" })
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "plugin-checkin.json")
+  for (const n of readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-"))) rmSync(join(dir, n), { force: true })
+  const stale = {
+    "ima|someone-else": { day: "2026-12-19", outcome: "failed", until: 111, msg: "other" },
+    "ima|u-doctor": { day: "2026-12-19", outcome: "action_required", until: 222, msg: "mine" },
+  }
+  writeFileSync(file, JSON.stringify(stale), "utf8")
+  const { code, out } = await run({
+    args: ["--fix-checkin-state"],
+    grants: [{ title: "每日登录福利", amount: 50, ts: todayTs() }],
+  })
+  assert.equal(code, 0, out)
+  const next = JSON.parse(readFileSync(file, "utf8"))
+  assert.equal(next["ima|u-doctor"].outcome, "done")
+  assert.equal(next["ima|u-doctor"].until, undefined)
+  assert.equal(next["ima|someone-else"].outcome, "failed")
+  assert.equal(next["ima|someone-else"].until, 111)
+  const backups = readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-"))
+  assert.equal(backups.length, 1)
+  assert.match(backups[0], /^plugin-checkin\.json\.bak-\d{14}-[0-9a-f]{8}$/)
+})
+
+test("--fix-checkin-state：多个候选且没有 uid 匹配时拒绝修改", async () => {
+  writeSeed({ uid: "u-doctor" })
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "plugin-checkin.json")
+  for (const n of readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-"))) rmSync(join(dir, n), { force: true })
+  const raw = JSON.stringify({
+    "ima|alice": { day: "2026-12-19", outcome: "action_required", until: 111, msg: "a" },
+    "ima|bob": { day: "2026-12-19", outcome: "failed", until: 222, msg: "b" },
+  })
+  writeFileSync(file, raw, "utf8")
+  const { code, out } = await run({
+    args: ["--fix-checkin-state"],
+    grants: [{ title: "每日登录福利", amount: 50, ts: todayTs() }],
+  })
+  assert.equal(code, 1)
+  assert.match(out, /✗ 修复签到状态/)
+  assert.match(out, /没有唯一匹配|拒绝修改/)
+  assert.equal(readFileSync(file, "utf8"), raw, "拒绝时文件内容必须原样保留")
+  assert.equal(readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-")).length, 0, "拒绝时不应生成备份")
+})
+
+const checkinCalls = () => mock.state.calls.filter((c) => c.path.endsWith("/daily_login_activity/check_in"))
+
+test("--probe-checkin：默认不探测；显式标志只调一次 claimDaily，打印 claimed 且不写文件", async () => {
+  writeSeed()
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "plugin-checkin.json")
+  const before = existsSync(file) ? readFileSync(file, "utf8") : null
+  const backupsBefore = readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-")).length
+
+  mock.state.calls.length = 0
+  const plain = await run()
+  assert.ok(!plain.out.includes("签到探针"), "默认只读，不应出现签到探针")
+  assert.equal(checkinCalls().length, 0, "默认只读不应打 check_in")
+
+  mock.state.calls.length = 0
+  const probed = await run({ args: ["--probe-checkin"], checkin: "ok" })
+  assert.match(probed.out, /签到探针/)
+  assert.match(probed.out, /分类=claimed/)
+  assert.equal(checkinCalls().length, 1, "--probe-checkin 只能调用一次 claimDaily")
+  const after = existsSync(file) ? readFileSync(file, "utf8") : null
+  assert.equal(after, before, "探针不能改 plugin-checkin.json")
+  assert.equal(readdirSync(dir).filter((n) => n.startsWith("plugin-checkin.json.bak-")).length, backupsBefore, "探针不能生成备份")
+})
+
+test("--probe-checkin：already / refused 分类正确，各只请求一次 check_in", async () => {
+  writeSeed()
+  mock.state.calls.length = 0
+  let r = await run({ args: ["--probe-checkin"], checkin: "already" })
+  assert.match(r.out, /分类=already/)
+  assert.equal(checkinCalls().length, 1)
+
+  mock.state.calls.length = 0
+  r = await run({ args: ["--probe-checkin"], checkin: "refused" })
+  assert.match(r.out, /分类=refused/)
+  assert.equal(checkinCalls().length, 1)
+})
+
+test("--refresh-models：只读强制读一次目录并打印条数，不改文件", async () => {
+  writeSeed()
+  const dir = join(home, ".config", "magpie")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "plugin-checkin.json")
+  const before = existsSync(file) ? readFileSync(file, "utf8") : null
+  mock.state.calls.length = 0
+  const { code, out } = await run({ args: ["--refresh-models"] })
+  assert.equal(code, 0, out)
+  assert.match(out, /刷新目录.*force:true.*免费目录 3 条/)
+  const modelCalls = mock.state.calls.filter((c) => c.path.endsWith("/model_manage/get_models"))
+  assert.ok(modelCalls.length >= 3, `预期额外一次目录请求，实际 ${modelCalls.length}`)
+  const after = existsSync(file) ? readFileSync(file, "utf8") : null
+  assert.equal(after, before)
+  assert.ok(!out.includes("tok-doctor") && !out.includes("ref-doctor"), "不能泄露 token")
 })

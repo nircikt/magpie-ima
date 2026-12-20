@@ -103,9 +103,9 @@ curl -sS -X POST https://ima.qq.com/cgi-bin/daily_login_activity/sign -d '{}'
 所以签到的判定顺序是：
 
 1. 流水里今天已有福利 → `done`，金额取自流水（服务端的钱，不是我们领的）；
-2. 活动日历说今天可领 → 调 `check_in`（唯一真实 body `{"type":1}`）；HTTP 200 + `code:0` 且 `reward_received`/`rewardReceived` > 0 → `claimed`；HTTP 200 + `code:1002` `today already checked in` → `already` → `done`；
-3. HTTP 403 → `failed` + `refused:true`：这是指纹缺失/不匹配，不是「官方客户端独占」。只发一次写请求，插件本地冷却 30 分钟，不写 `until`、不返回 `action_required`/`inactive`；提示重新扫码或粘贴官方客户端请求里的完整 `x-ima-cookie` 后重试；
-4. 日历说已过期/已领 → `ineligible` / `done`；
+2. 活动日历说今天可领 → 调 `check_in`（唯一真实 body `{"type":1}`）；HTTP 200 + `code:0` 且 `reward_received`/`rewardReceived` > 0 → `claimed`；HTTP 200 + `code:1002` `today already checked in` → `already` → `done`。`code:0` 但文案是肯定语气的已签/已领也归 `already`；带「失败/无法/不能」等否定词的文案不算已领（如「今日已领取失败」），走 ambiguous/failed 由流水复核。`code:1005` 直接 `ambiguous:true`，不再当形状错误重放写请求；
+3. HTTP 403 → `failed` + `refused:true`：这是指纹缺失/不匹配，不是「官方客户端独占」。只发一次写请求，插件本地冷却 30 分钟（宿主定时 checkin 与手点「立即签到」共用同一份冷却 memo 与 single-flight），不写 `until`、不返回 `action_required`/`inactive`；提示重新扫码或粘贴官方客户端请求里的完整 `x-ima-cookie` 后重试；重新登录成功清除该账号旧 memo；
+4. 日历说已过期/已领 → `ineligible` / `done`；日历明确 `claimedToday` 时即使流水暂未到账也回 `done`；
 5. 什么都读不到 → `failed`（可重试）。
 
 宁可报「没领到 + 原因」，也不猜一个「大概发了吧」。

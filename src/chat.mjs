@@ -12,6 +12,7 @@
 
 import { randomBytes } from "node:crypto"
 import { CARRY_CHAR_BUDGET, COPILOT_DENIED_CODE, COPILOT_DENIED_HINT } from "./constants.mjs"
+import { errorPayload } from "./errors.mjs"
 import { ImaError, numericLike } from "./http.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
@@ -446,11 +447,17 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
               : err?.copilotDenied
                 ? COPILOT_DENIED_HINT
                 : ""
+          const payload = errorPayload({
+            status: Number(err?.status) || 0,
+            message: `${String(err?.message ?? err)}${hint}`,
+            code,
+            pluginCode: err?.busy ? "IMA_RATE_LIMITED" : err?.copilotDenied ? "IMA_COPILOT_DENIED" : undefined,
+            stage: err?.stage,
+            retryable: err?.retryable === true,
+          })
           frame({
             error: {
-              message: `${String(err?.message ?? err)}${hint}`,
-              type: "api_error",
-              code: code || null,
+              ...payload.error,
               ...(err?.auth ? { signIn: "expired" } : {}),
             },
           })
@@ -580,37 +587,15 @@ export async function aggregateOpenAI(res, modelId, { signal, idleMs, includeRea
   }
 }
 
-function defaultPluginCode(status, code) {
-  if (code === 41) return "IMA_AUTH_EXPIRED"
-  if (code === 300104) return "IMA_COPILOT_DENIED"
-  if (code === 3 || status === 429) return "IMA_RATE_LIMITED"
-  if (status === 402) return "IMA_BILLING_REQUIRED"
-  if (status === 400) return "IMA_BAD_REQUEST"
-  if (status === 404) return "IMA_NOT_FOUND"
-  return "IMA_UPSTREAM_UNKNOWN"
-}
-
-export function errorResponse(status, message, { signIn, retryAfter, code, pluginCode, stage } = {}) {
+export function errorResponse(status, message, { signIn, retryAfter, code, pluginCode, stage, retryable } = {}) {
+  const payload = errorPayload({ status, message, code, pluginCode, stage, retryable })
+  const { error } = payload
   const headers = { "content-type": "application/json; charset=utf-8" }
   if (signIn) headers["X-Magpie-Sign-In"] = signIn
   if (retryAfter) headers["Retry-After"] = String(retryAfter)
-  if (Number.isFinite(Number(code)) && Number(code) !== 0) headers["X-Magpie-Error-Code"] = String(Number(code))
-  const stableCode = pluginCode || defaultPluginCode(Number(status) || 0, Number(code) || 0)
-  headers["X-Magpie-Plugin-Code"] = stableCode
-  return new Response(
-    JSON.stringify({
-      error: {
-        message: String(message ?? "ima 请求失败"),
-        type: "api_error",
-        code: Number.isFinite(Number(code)) && Number(code) !== 0 ? Number(code) : null,
-        plugin_code: stableCode,
-        upstream_code: Number.isFinite(Number(code)) ? Number(code) : null,
-        retryable: status === 429 || status === 502 || status === 503 || status === 504,
-        ...(stage ? { stage: String(stage).slice(0, 40) } : {}),
-      },
-    }),
-    { status, headers },
-  )
+  if (error.code !== null) headers["X-Magpie-Error-Code"] = String(error.code)
+  headers["X-Magpie-Plugin-Code"] = error.plugin_code
+  return new Response(JSON.stringify(payload), { status, headers })
 }
 
 export const _chat = { TEXT_KEYS, CONTROL, chunkId }

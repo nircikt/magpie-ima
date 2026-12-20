@@ -22,6 +22,7 @@ import { ImaError, numericLike, postJson } from "./http.mjs"
 import { beijingDay, beijingMidnight } from "./account.mjs"
 import { EP } from "./constants.mjs"
 import { accountCacheKey, accountIdentity } from "./identity.mjs"
+import { redactError } from "./errors.mjs"
 
 const num = (v) => {
   return numericLike(v) ?? 0
@@ -158,6 +159,63 @@ export const isClaimed = (d) => {
   return /已领|已签/.test(button) && !/待|解锁/.test(button)
 }
 
+/** 只认显式布尔 true：缺字段 / 字符串 / 数字一律不算，避免把「不知道」猜成「已领」。 */
+const explicitlyTrue = (...values) => values.some((v) => v === true)
+
+/** 行本身是否说「已领」：button 文案，或行内显式布尔字段。 */
+const rowSaysClaimed = (row) => {
+  if (!row) return false
+  if (isClaimed(row)) return true
+  const raw = row.raw && typeof row.raw === "object" ? row.raw : row
+  return explicitlyTrue(
+    raw.claimed,
+    raw.is_claimed,
+    raw.isClaimed,
+    raw.checked,
+    raw.checked_in,
+    raw.checkedIn,
+    raw.received,
+    raw.is_received,
+    raw.isReceived,
+    raw.signed,
+  )
+}
+
+/**
+ * 明确可领：未领，且 status === 3 或 button 是明确的待领/可领/去领/签到。
+ * 缺 status 也缺文案、待解锁、已过期都不算可领。
+ */
+export const isClaimableDay = (row) => {
+  if (!row || rowSaysClaimed(row)) return false
+  const button = String(row?.button ?? "")
+  return row?.status === 3 || /待领|可领|去领/.test(button) || (/签到/.test(button) && !/解锁/.test(button))
+}
+
+/** 信封顶层/嵌套 data 里若显式给出「今日已领」布尔值，只认 === true。 */
+const envelopeSaysClaimedToday = (env) =>
+  [env, env?.data].some(
+    (o) =>
+      !!o &&
+      typeof o === "object" &&
+      explicitlyTrue(
+        o.claimed,
+        o.today_claimed,
+        o.todayClaimed,
+        o.is_claimed,
+        o.isClaimed,
+        o.claimed_today,
+        o.is_claimed_today,
+        o.isClaimedToday,
+        o.checked_in,
+        o.checkedIn,
+        o.today_checked_in,
+        o.todayCheckedIn,
+        o.has_checked_in,
+        o.hasCheckedIn,
+        o.today_signed,
+      ),
+  )
+
 export function normalizeDayRow(row) {
   // 真实行：{ button: "签到", reward: "50算力", status: 3, top: "今日" }
   const day = String(row?.date ?? row?.day ?? row?.top ?? row?.index ?? "").slice(0, 32)
@@ -192,6 +250,10 @@ export async function readActivity(account, { now = Date.now(), fetchImpl, signa
       if (!known.some(Array.isArray)) throw new ImaError("ima 的活动日历响应没有按天数组", { kind: "shape" })
       const days = pickDayRows(env).map(normalizeDayRow)
       const today = beijingDay(now)
+      const todayRow = days.find((d) => d.day === "今日") || days.find((d) => d.day === today) || null
+      // 归一化布尔：只来自今日行或信封的明确证据；读不到 / 缺字段一律 false，不猜。
+      const claimedToday = rowSaysClaimed(todayRow) || envelopeSaysClaimedToday(env)
+      const claimableToday = !claimedToday && isClaimableDay(todayRow)
       value = {
         ok: true,
         days,
@@ -199,21 +261,28 @@ export async function readActivity(account, { now = Date.now(), fetchImpl, signa
         // 写成「已签 0 天」。
         checkinDays: numOrNull(env?.checkin_days ?? env?.checkinDays),
         totalRewardPoints: numOrNull(env?.total_reward_points ?? env?.totalRewardPoints),
-        today: days.find((d) => d.day === "今日") || days.find((d) => d.day === today) || null,
+        today: todayRow,
         // 周奖励/连签奖励只做只读呈现：不自动写 type:2，先等真实响应证据。
         weekly: days.find((d) => /连续\s*7|满签|周奖励|本周/.test(`${d.day} ${d.button}`)) || null,
         // 「已领取」里也有「领取」两个字：先判已领，再判可领；满签奖励那行
         // button 是「连续7天签到解锁」，带「解锁」，不算可领
-        claimable: days.filter(
-          (d) =>
-            !isClaimed(d) &&
-            (d.status === 3 || /待领|可领|去领/.test(d.button) || (/签到/.test(d.button) && !/解锁/.test(d.button))),
-        ),
-        claimed: days.filter(isClaimed),
+        claimable: days.filter(isClaimableDay),
+        claimed: days.filter((d) => rowSaysClaimed(d)),
+        claimedToday,
+        claimableToday,
         raw: env,
       }
     } catch (e) {
-      value = { ok: false, days: [], today: null, claimable: [], claimed: [], error: String(e?.message ?? e) }
+      value = {
+        ok: false,
+        days: [],
+        today: null,
+        claimable: [],
+        claimed: [],
+        claimedToday: false,
+        claimableToday: false,
+        error: redactError(e, 160),
+      }
     }
     cache.set(key, { at: Date.now(), value })
     cap(cache)
@@ -314,6 +383,13 @@ export function todayGrants(rows, now = Date.now()) {
 export const dailyGrants = (grants) => grants.filter((g) => /每日登录|每日福利|签到|登录福利/.test(g.title))
 export const activityGrants = (grants) => grants.filter((g) => /活动|任务|奖励|福利/.test(g.title) && !/每日登录|签到/.test(g.title))
 
+/** 「今日已签到/已领取」文案判据：带失败/无法等否定词时不能算已领。 */
+export function isAlreadyMessage(text) {
+  const s = String(text ?? "")
+  if (/失败|未成功|无法|不能/.test(s)) return false
+  return /today already checked in|already checked in|已签|已领|重复签到|重复领取|already/i.test(s)
+}
+
 /**
  * 尝试领取每日福利。
  *
@@ -347,7 +423,8 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
       )
       const msg = String(env?.msg ?? env?.Msg ?? env?.data?.msg ?? "")
       // code 0 不等于「领到了」：ima 对重复签到也回 code 0 +「今日已签到」。
-      if (/已签|已领|重复|already/i.test(msg)) {
+      // 但「今日已领取失败」之类否定文案不是已领，必须走下面的 ambiguous。
+      if (isAlreadyMessage(msg)) {
         return { ok: false, already: true, credit, message: msg, body, env, tried }
       }
       // 只有明确到账数字或明确成功文案才算 claimed；否则换一档 body 继续取证。
@@ -371,16 +448,14 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
         tried,
       }
     } catch (e) {
-      tried.push({ body, code: e?.code ?? 0, status: e?.status ?? 0, message: String(e?.message ?? e) })
+      tried.push({ body, code: e?.code ?? 0, status: e?.status ?? 0, message: redactError(e, 200) })
       if (e instanceof ImaError && (e.auth || e.busy)) throw e
       // 上游把重复领取放在非零业务码里：HTTP 200 + code 1002
       // "today already checked in"。它不是失败，也不是新的领取；按 already
       // 收敛成 done，避免宿主把已到账的一天报成 failed 再反复重试。
       const failureText = String(e?.message ?? "")
       const failureWords = /失败|未成功|无法|不能/.test(failureText)
-      const alreadyText =
-        /today already checked in|already checked in|今日已签|今日已领|重复签到/i.test(failureText) ||
-        /已领取/.test(failureText)
+      const alreadyText = isAlreadyMessage(failureText)
       if (e?.code === 1002 || (!failureWords && alreadyText)) {
         return {
           ok: false,
@@ -393,9 +468,9 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
       }
       // 网络/超时/取消不重放：check_in 不是幂等端点，重放会变成多次领取。
       if (e?.network || e?.timeout || e?.cancelled || e?.retryable) {
-        return { ok: false, network: !!e?.network, message: String(e?.message ?? e), tried }
+        return { ok: false, network: !!e?.network, timeout: !!e?.timeout, message: redactError(e, 200), tried }
       }
-      if (e?.refused) {
+      if (e?.refused || Number(e?.code) === 403) {
         return {
           ok: false,
           refused: true,
@@ -406,12 +481,16 @@ export async function claimDaily(account, { now = Date.now(), fetchImpl } = {}) 
         }
       }
       if (e?.status === 404) {
-        return { ok: false, missing: true, tried, message: String(e?.message ?? e) }
+        return { ok: false, missing: true, tried, message: redactError(e, 200) }
+      }
+      // 1005 是「签到结果不明确」：不能当形状错误重放写请求，交给流水复核。
+      if (e?.code === 1005) {
+        return { ok: false, ambiguous: true, code: 1005, tried, message: redactError(e, 200) }
       }
       // 只有明确的「请求形状不对」才换下一档 body；其它业务错误直接收敛，
       // 避免一次签到被放大成多次写请求。
-      if (!(e?.code === 1005 || /TYPE_UNSPECIFIED|shape|形状/i.test(String(e?.message ?? e)))) {
-        return { ok: false, tried, message: String(e?.message ?? e) }
+      if (!(/TYPE_UNSPECIFIED|shape|形状/i.test(String(e?.message ?? e)))) {
+        return { ok: false, tried, message: redactError(e, 200) }
       }
     }
   }
@@ -431,7 +510,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
       outcome: "done",
       code: 0,
       ...(credit > 0 ? { credit } : {}),
-      message: `每日登录福利 +${credit || "?"} 算力（流水实证 ${new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })}）`,
+      message: redactError(`每日登录福利 +${credit || "?"} 算力（流水实证 ${new Date(daily[0].ts).toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })}）`),
     }
   }
 
@@ -440,7 +519,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
       outcome: "done",
       code: num(claim.code) || 1002,
       ...(num(claim.credit) > 0 ? { credit: num(claim.credit) } : {}),
-      message: `今日已签到${claim.message ? `（ima：${String(claim.message).slice(0, 80)}）` : ""}`,
+      message: redactError(`今日已签到${claim.message ? `（ima：${String(claim.message).slice(0, 80)}）` : ""}`),
     }
   }
 
@@ -450,13 +529,22 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
       outcome: "claimed",
       code: num(claim.env?.code) || 0,
       ...(credit > 0 ? { credit } : {}),
-      message: credit > 0 ? `签到成功，+${credit} 算力` : "签到成功（ima 没回具体数值）",
+      message: redactError(credit > 0 ? `签到成功，+${credit} 算力` : "签到成功（ima 没回具体数值）"),
+    }
+  }
+
+  // 日历明确说今日已领取（即使流水还没看到入账）：与 usage 的 claimed 口径一致。
+  if (activity?.ok !== false && activity?.claimedToday === true) {
+    return {
+      outcome: "done",
+      ...(num(activity.today?.reward) > 0 ? { credit: num(activity.today.reward) } : {}),
+      message: redactError(`今日福利已领取${num(activity.today?.reward) > 0 ? `（+${num(activity.today.reward)} 算力）` : ""}`),
     }
   }
 
   const today = activity?.today
   if (today && isClaimed(today)) {
-    return { outcome: "done", ...(today.reward > 0 ? { credit: today.reward } : {}), message: `今日福利已领取${today.reward ? `（+${today.reward} 算力）` : ""}` }
+    return { outcome: "done", ...(today.reward > 0 ? { credit: today.reward } : {}), message: redactError(`今日福利已领取${today.reward ? `（+${today.reward} 算力）` : ""}`) }
   }
   if (today && /过期|结束/.test(today.button)) {
     return { outcome: "ineligible", message: "今天的签到窗口已关闭" }
@@ -485,7 +573,7 @@ export function summarizeCheckin({ grants = [], activity = null, claim = null, n
     outcome: "failed",
     ...(claim?.refused ? { refused: true } : {}),
     ...(failCode ? { code: failCode } : {}),
-    message: `签到未完成：${String(reason).slice(0, 180)}`,
+    message: redactError(`签到未完成：${String(reason).slice(0, 180)}`),
   }
 }
 
@@ -494,43 +582,66 @@ export const _activity = { num, looksLikeDayRow }
 const REWARD_TTL_MS = 5 * 60_000
 const REWARD_FAIL_TTL_MS = 30_000
 
-/** 只读奖励位发现（activity_tab/query_res_slots，实测存在）。不领取、不写。 */
-export async function readRewardSlots(account, { fetchImpl, now = Date.now(), force = false } = {}) {
+/** 旧缓存里存的是数组：包装成详细结果，热重载时不炸。 */
+const detailFromLegacyCache = (hit, fallbackError) => ({
+  ok: !hit?.failed,
+  items: Array.isArray(hit?.value) ? hit.value : [],
+  error: hit?.failed ? fallbackError : null,
+  failedSources: [],
+  partial: false,
+})
+
+/**
+ * 只读奖励位发现（详细版）。主端点失败才回退 NL 端点；不领取、不写。
+ * 返回 { ok, items, error, failedSources, partial }。
+ * ok=false 时 items 为空，failedSources 列出失败过的端点；不把「读不到」说成「没有」。
+ */
+export async function readRewardSlotsDetailed(account, { fetchImpl, now = Date.now(), force = false } = {}) {
   const key = keyOf(account)
   const hit = rewardCache.get(key)
   if (!force && hit && now - hit.at < (hit.failed ? REWARD_FAIL_TTL_MS : REWARD_TTL_MS)) {
-    if (hit.failed) return []
-    return hit.value
+    if (hit.value && typeof hit.value === "object" && !Array.isArray(hit.value)) return hit.value
+    return detailFromLegacyCache(hit, "ima 奖励位读取失败")
   }
   const flying = rewardInflight.get(key)
   if (flying) return flying
   const job = (async () => {
-    let value = []
-    let failed = false
-    try {
-      let env = null
+    const failedSources = []
+    const errors = []
+    const items = []
+    let ok = false
+    for (const url of [EP.rewardSlots, EP.rewardSlotsNl]) {
       try {
-        env = await postJson(EP.rewardSlots, { resSlotTypes: [10, 7], sceneType: 6 }, account, { timeout: 12_000, fetchImpl })
-      } catch {
-        env = await postJson(EP.rewardSlotsNl, { resSlotTypes: [10, 7], sceneType: 6 }, account, { timeout: 12_000, fetchImpl })
+        const env = await postJson(url, { resSlotTypes: [10, 7], sceneType: 6 }, account, { timeout: 12_000, fetchImpl })
+        const rows = [env?.slot_data, env?.data?.slot_data, env?.slots, env?.data?.slots, env?.items, env?.data?.items].find(Array.isArray) ?? []
+        for (const r of rows) {
+          const item = {
+            title: String(r?.title ?? r?.desc ?? r?.description ?? ""),
+            reward: rewardAmount(r?.reward ?? r?.reward_text ?? ""),
+            jumpUrl: String(r?.pc_jump_url ?? r?.jump_url ?? ""),
+            status: numOrNull(r?.user_act_status ?? r?.status),
+            endTime: numOrNull(r?.end_time_ms),
+            raw: r,
+          }
+          if (item.title || item.jumpUrl) items.push(item)
+        }
+        ok = true
+        break
+      } catch (e) {
+        failedSources.push(url)
+        errors.push(redactError(e, 160))
       }
-      const rows = [env?.slot_data, env?.data?.slot_data, env?.slots, env?.data?.slots].find(Array.isArray) ?? []
-      value = rows
-        .map((r) => ({
-          title: String(r?.title ?? r?.desc ?? r?.description ?? ""),
-          reward: rewardAmount(r?.reward ?? r?.reward_text ?? ""),
-          jumpUrl: String(r?.pc_jump_url ?? r?.jump_url ?? ""),
-          status: numOrNull(r?.user_act_status ?? r?.status),
-          endTime: numOrNull(r?.end_time_ms),
-          raw: r,
-        }))
-        .filter((s) => s.title || s.jumpUrl)
-    } catch {
-      failed = true
     }
-    rewardCache.set(key, { at: Date.now(), failed, value })
+    const detail = {
+      ok,
+      items,
+      error: ok ? null : errors.join("；") || "ima 奖励位读取失败",
+      failedSources,
+      partial: ok && failedSources.length > 0,
+    }
+    rewardCache.set(key, { at: Date.now(), failed: !ok, value: detail })
     cap(rewardCache)
-    return value
+    return detail
   })()
   rewardInflight.set(key, job)
   try {
@@ -540,55 +651,139 @@ export async function readRewardSlots(account, { fetchImpl, now = Date.now(), fo
   }
 }
 
+/** 只读奖励位发现（兼容旧调用）：返回数组；读失败返回 []。 */
+export async function readRewardSlots(account, opts = {}) {
+  const detail = await readRewardSlotsDetailed(account, opts)
+  return detail.ok && Array.isArray(detail.items) ? detail.items : []
+}
+
+/** 解析真实 infos 形状：对象索引 {"0":{...}}、数组、JSON 字符串或嵌套，都容错。 */
+function infoEntries(infos, depth = 0) {
+  if (!infos || depth > 3) return []
+  if (typeof infos === "string") {
+    const text = infos.trim()
+    if (!text || (text[0] !== "{" && text[0] !== "[")) return []
+    try {
+      return infoEntries(JSON.parse(text), depth + 1)
+    } catch {
+      return []
+    }
+  }
+  if (Array.isArray(infos)) return infos.flatMap((x) => infoEntries(x, depth + 1))
+  if (typeof infos === "object") {
+    if (["entrance_text", "entranceText", "jump_url", "jumpUrl", "pc_jump_url", "jump_type"].some((k) => k in infos)) return [infos]
+    return Object.values(infos).flatMap((x) => infoEntries(x, depth + 1))
+  }
+  return []
+}
+
+const textOf = (v) => (typeof v === "string" || typeof v === "number" ? String(v) : "")
+
+function availableRowsFromEnv(env) {
+  if (Array.isArray(env)) return env
+  const candidates = [
+    env?.activities, env?.data?.activities, env?.list, env?.data?.list,
+    env?.items, env?.data?.items, Array.isArray(env?.data) ? env.data : null,
+  ]
+  return candidates.find(Array.isArray) ?? []
+}
+
+function normalizeAvailableActivity(r) {
+  if (!r || typeof r !== "object") return null
+  // 实测 2026-12-19：infos 是 {"0":{entrance_text,jump_type,jump_url},...} 对象；
+  // 也容忍数组 / JSON 字符串 / 嵌套形状。
+  const infos = infoEntries(r?.infos)
+  const infoText = infos.map((x) => textOf(x?.entrance_text ?? x?.entranceText ?? x?.title)).find((s) => s.trim()) || ""
+  const infoUrl = infos.map((x) => textOf(x?.jump_url ?? x?.jumpUrl ?? x?.pc_jump_url)).find((s) => s.trim()) || ""
+  const title = (textOf(r?.title) || textOf(r?.name) || textOf(r?.act_name) || textOf(r?.activity_name) || textOf(r?.desc) || infoText).slice(0, 80)
+  const desc = (textOf(r?.description) || textOf(r?.desc) || textOf(r?.sub_title) || textOf(r?.sub_desc) || textOf(r?.rule)).slice(0, 160)
+  const jumpUrl = textOf(r?.jump_url) || textOf(r?.pc_jump_url) || textOf(r?.jumpUrl) || textOf(r?.url) || infoUrl
+  const item = {
+    activityId: textOf(r?.activity_id) || textOf(r?.activityId) || textOf(r?.id),
+    activityType: numOrNull(r?.activity_type ?? r?.activityType),
+    title,
+    desc,
+    reward: rewardAmount(r?.reward ?? r?.reward_text ?? r?.rewardText ?? r?.award ?? ""),
+    status: numOrNull(r?.status ?? r?.user_act_status ?? r?.act_status),
+    redDot: r?.need_red_dot === true || r?.needRedDot === true,
+    startTime: numOrNull(r?.start_time_ms ?? r?.startTime),
+    endTime: numOrNull(r?.end_time_ms ?? r?.endTime),
+    jumpUrl,
+    raw: r,
+  }
+  return item.activityId || title || desc || jumpUrl ? item : null
+}
+
+/** 按 activityId / title / jumpUrl 任一非空键去重：两路来源同一活动只留先到的一条。 */
+function dedupeAvailable(items) {
+  const seen = new Set()
+  const out = []
+  for (const item of items) {
+    const keys = []
+    const add = (prefix, value) => {
+      const v = String(value ?? "").trim()
+      if (v) keys.push(`${prefix}:${v}`)
+    }
+    add("id", item.activityId)
+    add("title", item.title)
+    add("url", item.jumpUrl)
+    if (keys.length && keys.some((k) => seen.has(k))) continue
+    for (const k of keys) seen.add(k)
+    out.push(item)
+  }
+  return out
+}
+
 /**
- * 只读活动列表发现（候选路由）。失败返回 []，不影响余额/日历。
- * 这里只展示 title/status/reward，不调用 complete_activity/report_activity 等写端点。
+ * 只读活动列表发现（详细版）。
+ * 同时读 activity_tab 与 activity_tab_nl 两个只读端点并合并去重：
+ * 第一个端点返回空数组时仍读第二个，不让空结果遮住另一路的数据。
+ * 返回 { ok, items, error, failedSources, partial }：
+ *   ok=true  至少一个来源读取成功（items 为可用并集；partial 表示另一路失败）
+ *   ok=false 全部来源失败（items=[]，error 为错误摘要）
+ * 不调用 complete_activity / report_activity 等任何写端点。
  */
-export async function readAvailableActivities(account, { fetchImpl, now = Date.now(), force = false } = {}) {
+export async function readAvailableActivitiesDetailed(account, { fetchImpl, now = Date.now(), force = false } = {}) {
   const key = keyOf(account)
   const hit = availableCache.get(key)
-  if (!force && hit && now - hit.at < (hit.failed ? REWARD_FAIL_TTL_MS : REWARD_TTL_MS)) return hit.failed ? [] : hit.value
+  if (!force && hit && now - hit.at < (hit.failed ? REWARD_FAIL_TTL_MS : REWARD_TTL_MS)) {
+    if (hit.value && typeof hit.value === "object" && !Array.isArray(hit.value)) return hit.value
+    return detailFromLegacyCache(hit, "ima 活动列表读取失败")
+  }
   const flying = availableInflight.get(key)
   if (flying) return flying
   const job = (async () => {
-    let value = []
-    let failed = false
-    try {
-      let env = null
-      try {
-        env = await postJson(EP.availableActivities, {}, account, { timeout: 12_000, fetchImpl })
-      } catch {
-        env = await postJson(EP.availableActivitiesNl, {}, account, { timeout: 12_000, fetchImpl })
+    const sources = [EP.availableActivities, EP.availableActivitiesNl]
+    const settled = await Promise.allSettled(
+      sources.map((url) => postJson(url, {}, account, { timeout: 12_000, fetchImpl })),
+    )
+    const merged = []
+    const failedSources = []
+    const errors = []
+    let succeeded = 0
+    settled.forEach((res, i) => {
+      if (res.status === "fulfilled") {
+        succeeded += 1
+        for (const row of availableRowsFromEnv(res.value)) {
+          const item = normalizeAvailableActivity(row)
+          if (item) merged.push(item)
+        }
+      } else {
+        failedSources.push(sources[i])
+        errors.push(redactError(res.reason?.message ?? res.reason ?? "unknown error", 160))
       }
-      const rows = [env?.activities, env?.data?.activities, env?.list, env?.data?.list, env?.items, env?.data?.items].find(Array.isArray) ?? []
-      value = rows
-        .map((r) => {
-          // 实测 2026-12-19：infos 是 {"0":{entrance_text,jump_type,jump_url},...} 对象。
-          const infos = r?.infos && typeof r.infos === "object" ? Object.values(r.infos) : []
-          const first = infos.find((x) => x && typeof x === "object" && (x.entrance_text || x.jump_url)) || {}
-          const title = String(r?.title ?? r?.name ?? r?.act_name ?? r?.desc ?? first.entrance_text ?? "").slice(0, 80)
-          const desc = String(r?.description ?? r?.desc ?? r?.sub_title ?? r?.rule ?? "").slice(0, 160)
-          return {
-            activityId: String(r?.activity_id ?? r?.id ?? ""),
-            activityType: numOrNull(r?.activity_type),
-            title,
-            desc,
-            reward: rewardAmount(r?.reward ?? r?.reward_text ?? r?.award ?? ""),
-            status: numOrNull(r?.status ?? r?.user_act_status ?? r?.act_status),
-            redDot: r?.need_red_dot === true,
-            startTime: numOrNull(r?.start_time_ms ?? r?.startTime),
-            endTime: numOrNull(r?.end_time_ms ?? r?.endTime),
-            jumpUrl: String(r?.jump_url ?? r?.pc_jump_url ?? r?.url ?? first.jump_url ?? ""),
-            raw: r,
-          }
-        })
-        .filter((s) => s.title || s.desc || s.jumpUrl)
-    } catch {
-      failed = true
+    })
+    const ok = succeeded > 0
+    const detail = {
+      ok,
+      items: dedupeAvailable(merged),
+      error: ok ? null : errors.join("；") || "ima 活动列表读取失败",
+      failedSources,
+      partial: ok && failedSources.length > 0,
     }
-    availableCache.set(key, { at: Date.now(), failed, value })
+    availableCache.set(key, { at: Date.now(), failed: !ok, value: detail })
     cap(availableCache)
-    return value
+    return detail
   })()
   availableInflight.set(key, job)
   try {
@@ -596,6 +791,12 @@ export async function readAvailableActivities(account, { fetchImpl, now = Date.n
   } finally {
     if (availableInflight.get(key) === job) availableInflight.delete(key)
   }
+}
+
+/** 只读活动列表发现（兼容旧调用）：返回数组；读失败返回 []。 */
+export async function readAvailableActivities(account, opts = {}) {
+  const detail = await readAvailableActivitiesDetailed(account, opts)
+  return detail.ok && Array.isArray(detail.items) ? detail.items : []
 }
 
 /** 只有上游明确给 status=0 且未过期才算可领；缺字段不伪造成可领。 */

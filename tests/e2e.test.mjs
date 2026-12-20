@@ -239,8 +239,9 @@ test("动态动作：可领时出现 claim-now；余额 0 时出现 copilot-rech
   assert.equal(claimable.checkin.claimable, true)
   assert.equal(claimable.checkin.target, 50)
   const daily = claimable.windows.find((w) => w.name === "每日福利")
-  assert.equal(daily.used, 0)
-  assert.equal(daily.remaining, 50)
+  assert.equal(daily.used, undefined)
+  assert.equal(daily.remaining, undefined)
+  assert.match(daily.display, /今日可领|今日已到账/)
   const oldBalance = mock.state.balance
   mock.state.activityRows = []
   mock.state.balance = { balance: "0", display_amount: "0", display_activity_amount: "0", display_paid_amount: "0", real_balance: "0" }
@@ -252,7 +253,7 @@ test("动态动作：可领时出现 claim-now；余额 0 时出现 copilot-rech
     assert.match(still.message, /仍不可用|0/)
     mock.state.balance = oldBalance
     const back = await plugin.auth.action(async () => record("u-actions-zero"), { id: "ima" }, { id: "copilot-recheck" })
-    assert.match(back.message, /已恢复/)
+    assert.match(back.message, /会话入口可用|未发送付费问答/)
   } finally {
     mock.state.balance = oldBalance
   }

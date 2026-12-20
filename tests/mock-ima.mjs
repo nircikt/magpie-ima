@@ -54,6 +54,9 @@ export async function startMock(overrides = {}) {
     tokenLive: true,
     refreshAuth: "ok", // ok | reject：refresh 端点会不会回业务码 41
     refreshCount: 0,
+    checkinCalls: 0,
+    checkinDelayMs: 0,
+    initCalls: 0,
     calls: [],
     ...overrides,
   }
@@ -79,6 +82,7 @@ export async function startMock(overrides = {}) {
         return json(res, { code: 0, models: body?.scene === 1 ? state.copilotRows : state.freeRows })
 
       case "/cgi-bin/session_logic/init_session":
+        state.initCalls += 1
         return json(res, { code: 0, session_id: "sess-1" })
 
       case "/cgi-bin/token_manager/get_balance":
@@ -97,6 +101,8 @@ export async function startMock(overrides = {}) {
         return json(res, { code: 0, activities: state.availableActivities })
 
       case "/cgi-bin/daily_login_activity/check_in": {
+        state.checkinCalls += 1
+        if (state.checkinDelayMs > 0) await new Promise((r) => setTimeout(r, state.checkinDelayMs))
         if (state.checkin === "refused") {
           res.writeHead(403, { "content-type": "text/plain" })
           return res.end("forbidden")
