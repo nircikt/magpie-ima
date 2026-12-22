@@ -42,6 +42,10 @@ import {
 } from "./src/constants.mjs"
 import { ImaError, cookieFor, defaultIua, isAuthFailure, stripImaPrefix } from "./src/http.mjs"
 import { redactError } from "./src/errors.mjs"
+import { randomBytes } from "node:crypto"
+import { normalizeTools, bridgeInstructions, resultAnchor, decodeBridgeOutput, correctionPrompt, toCompletion, completionToSSE } from "./src/toolbridge.mjs"
+import { createObserver, imaMetrics } from "./src/observability.mjs"
+import { projectConversation, _projection } from "./src/projection.mjs"
 import {
   accountFromPaste,
   accountOf,
@@ -227,6 +231,8 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     if (v === true || v === "true" || v === 1 || v === "1") return true
     return fallback
   }
+  const toolBridgeEnabled = boolOption("toolBridge", false)
+  const observer = createObserver({ trace: boolOption("trace", false), log: (message, level) => log(message, level) })
 
   const numOption = (key, fallback) => {
     const raw = option(key, fallback)
@@ -437,7 +443,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   const sendTurn = async (
     account,
     { model, question, conv, instructions, carried, contexts, signal },
-    { depth = 0, save = true, busyTries = 0 } = {},
+    { depth = 0, save = true, busyTries = 0, bridgeMode = false } = {},
   ) => {
     const key = sessionKeyOf(account, model.robot, conv)
     let entry = getSession(key)
@@ -478,6 +484,8 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     } catch (e) {
       // 用户取消：绝不重试（重发＝让上游再跑一遍、付费模型再扣一次）
       if (e?.cancelled || e?.name === "AbortError" || signal?.aborted) throw e
+      // 桥模式一次 sendTurn 只允许一个 POST。认证/会话修复不能秘密重问模型。
+      if (bridgeMode) throw e
       if (!(e instanceof ImaError) || depth >= 2) throw e
       if (e.auth) {
         // 没有 refresh_token 时重试是纯空转：同一张死票再打两次上游。
@@ -550,29 +558,90 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       }
     }
 
-    const { text, index } = lastUser(chat.messages)
-    if (!text) return errorResponse(400, "ima: 这轮没有 user 消息")
-
     const headers = new Headers(rawHeaders ?? {})
     const sessionId = String(headers.get("x-magpie-ima-session") ?? "").slice(0, 160)
+    // Explicit bridge mode is additive. Without both the operator opt-in and
+    // a host tool declaration, all legacy construction below is untouched.
+    const rawTools = Object.hasOwn(chat, "tools") ? chat.tools : undefined
+    const toolsPresent = rawTools !== undefined && rawTools !== null && !(Array.isArray(rawTools) && rawTools.length === 0)
+    const declaredTools = toolBridgeEnabled && toolsPresent ? normalizeTools(rawTools) : null
+    if (declaredTools && !declaredTools.ok) {
+      observer.emit("request", { stage: "tools", outcome: "rejected", reason: declaredTools.reason })
+      return errorResponse(400, "ima: 宿主工具声明无效，未向上游发送请求", { signIn: "kept", pluginCode: "IMA_TOOL_DECLARATIONS_INVALID", stage: "chat" })
+    }
+    const bridgeMode = !!declaredTools
+    const pending = bridgeMode ? _projection.pendingResults(chat.messages) : null
+    if (bridgeMode && !pending && (chat.messages.at(-1)?.role === "tool" || (chat.messages.at(-1)?.role === "assistant" && Array.isArray(chat.messages.at(-1)?.tool_calls)))) {
+      return errorResponse(409, "ima: 没有新的用户输入，不重放工具请求", { signIn: "kept", pluginCode: "IMA_TOOL_BRIDGE_NO_NEW_INPUT", stage: "chat" })
+    }
+
+    const { text, index } = pending ? { text: "", index: -1 } : lastUser(chat.messages)
+    if (!pending && !text) return errorResponse(400, "ima: 这轮没有 user 消息")
+
     const conv = conversationOf(chat.messages, sessionId)
-    const instructions = systemText(chat.messages)
-    const carried = transcript(chat.messages, index, numOption("carryTurns", SESSION_CARRY_TURNS))
-    const contexts = contextText(chat.messages)
+    const legacy = bridgeMode ? null : {
+      instructions: systemText(chat.messages),
+      carried: transcript(chat.messages, index, numOption("carryTurns", SESSION_CARRY_TURNS)),
+      contexts: contextText(chat.messages),
+    }
 
     try {
       const toolSignal = signal
       const idleMs = numOption("bodyIdleMs", 45_000)
-      const res = await sendTurn(account, { model, question: text, conv, instructions, carried, contexts, signal: toolSignal })
       const modelId = String(chat.model).replace(new RegExp(`^${PROVIDER}/`), "")
       // OpenAI 默认非流式：只有显式 stream:true 才走 SSE，省略字段必须回 JSON。
       const wantsStream = chat.stream === true || chat.stream === 1 || chat.stream === "true"
+      if (bridgeMode) {
+        const projected = projectConversation(chat.messages, sessionId, {
+          bridge: true,
+          instructions: bridgeInstructions(declaredTools.tools, { hasResults: !!pending }),
+          anchor: resultAnchor(!!pending),
+          carryTurns: numOption("carryTurns", SESSION_CARRY_TURNS),
+        })
+        const nonce = randomBytes(16).toString("hex")
+        const askBridge = async (question) => {
+          const res = await sendTurn(account, { model, question, conv, instructions: "", carried: "", contexts: "", signal: toolSignal, bridgeMode: true })
+          const raw = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: false, allowEmpty: true })
+          if (typeof raw?.choices?.[0]?.message?.content !== "string" || !raw.choices[0].message.content.trim()) {
+            return { kind: "invalid", reason: "empty_output", correctable: false }
+          }
+          return decodeBridgeOutput(raw.choices[0].message.content, declaredTools.tools, { nonce })
+        }
+        observer.emit("request", { stage: "bridge", outcome: "attempt", tools: declaredTools.tools.length, chars: projected.meta.chars, hasResults: projected.hasResults,
+          questionChars: projected.meta.questionChars, contextChars: projected.meta.contextChars, historyChars: projected.meta.historyChars,
+          selectedChars: projected.meta.selectedChars, contextBlocks: projected.meta.contextBlocks, selectedBlocks: projected.meta.selectedBlocks,
+          droppedBlocks: projected.meta.droppedBlocks, historyTurns: projected.meta.historyTurns, droppedTurns: projected.meta.droppedTurns,
+          historyOmittedChars: projected.meta.historyOmittedChars, toolChars: projected.meta.toolChars, omittedChars: projected.meta.omittedChars,
+          images: projected.meta.images, historyImages: projected.meta.historyImages, instructionChars: projected.meta.instructionChars })
+        observer.emit("request", { stage: "bridge", outcome: "projection", systemChars: projected.meta.systemChars, stableBlocks: projected.meta.stableBlocks, volatileBlocks: projected.meta.volatileBlocks })
+        let decoded = await askBridge(projected.text)
+        if (decoded.kind === "invalid" && decoded.correctable && !toolSignal?.aborted) {
+          observer.emit("request", { stage: "bridge", outcome: "correction", reason: decoded.reason })
+          // One explicit retry. Never echo the malformed answer or execute any
+          // part of it; same random correlation nonce, original projection.
+          decoded = await askBridge(projected.text + "\n\nHOST_BRIDGE_CORRECTION\n" + correctionPrompt(decoded.reason))
+        }
+        if (decoded.kind === "invalid") {
+          observer.emit("request", { stage: "bridge", outcome: "rejected", reason: decoded.reason })
+          return errorResponse(502, "ima: 上游没有给出符合宿主工具协议的结果", { signIn: "kept", pluginCode: "IMA_TOOL_BRIDGE_INVALID", stage: "chat" })
+        }
+        const completion = toCompletion(modelId, decoded, { includeReasoning: false, id: "chatcmpl-" + randomBytes(12).toString("hex"), created: Math.floor(Date.now() / 1000) })
+        observer.emit("request", { stage: "bridge", outcome: "completed", calls: decoded.kind === "calls" ? decoded.calls.length : 0, finish: completion.choices[0].finish_reason })
+        return completionToSSE(completion, { raw: wantsStream })
+      }
+      observer.emit("request", { stage: "chat", outcome: "attempt", stream: wantsStream, chars: text.length, carriedChars: legacy.carried.length, contextChars: legacy.contexts.length })
+      const res = await sendTurn(account, { model, question: text, conv, instructions: legacy.instructions, carried: legacy.carried, contexts: legacy.contexts, signal: toolSignal })
+      const onEvent = (ev) => observer.emit("request", { stage: "chat", stream: wantsStream, ...ev })
       if (!wantsStream) {
-        const data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking })
+        const data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
         return new Response(JSON.stringify(data), { headers: { "content-type": "application/json; charset=utf-8" } })
       }
-      return streamOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking })
+      return streamOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
     } catch (e) {
+      observer.emit("request", { stage: e?.stage || "chat", outcome: "error",
+        reason: e?.cancelled || e?.name === "AbortError" || signal?.aborted ? "cancelled" : e?.timeout ? "timeout" : e?.network ? "network"
+          : isAuthFailure(e) ? "auth" : e?.kind === "shape" ? "shape" : e?.busy ? "busy" : e?.copilotDenied ? "copilot_denied" : "upstream",
+        status: Number(e?.status) || 0, ok: false })
       if (e?.cancelled || e?.name === "AbortError" || signal?.aborted) {
         return errorResponse(499, "ima: 请求已取消", { signIn: "kept" })
       }
@@ -798,12 +867,20 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     provider: {
       id: PROVIDER,
       async models(_provider, { auth } = {}) {
-        const fallback = markFellBack(staticModels().models)
+        const advertise = (list) => toolBridgeEnabled && list && typeof list === "object"
+          ? Object.fromEntries(Object.entries(list).map(([id, m]) => [id, {
+            ...m,
+            toolcall: true,
+            capabilities: { ...m.capabilities, toolcall: true },
+            bridge: "host-tool-envelopes",
+          }]))
+          : list
+        const fallback = advertise(markFellBack(staticModels().models))
         const account = accountOf(auth)
         if (!account?.access) return fallback
         try {
           const fresh = await ensureFresh(account, { save: true })
-          return publicModels(await ensureCatalog(fresh))
+          return advertise(publicModels(await ensureCatalog(fresh)))
         } catch (e) {
           // 只有服务端说登录不行才报 expired；网络问题退回兜底目录，别让卡片变红
           if (e?.auth) throw Object.assign(new Error("ima 登录已失效，请重新登录"), { signIn: "expired" })
@@ -832,6 +909,18 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         return l !== "anon" && l === r
       },
       options: [
+        {
+          key: "toolBridge",
+          label: "实验性宿主工具信封兼容（默认关）",
+          description: "（默认关）仅当宿主同时显式提供工具且经宿主批准时启用。模型输出兼容信封；宿主决定工具暴露、审批与执行，插件不执行工具，也不宣称上游原生支持。聚合全文后再返回，历史回执不重放。",
+          default: false,
+        },
+        {
+          key: "trace",
+          label: "输出无内容诊断计数（默认关）",
+          description: "（默认关）仅记录白名单计数与固定标签，不记录原文、参数、回执、凭据或 URL。",
+          default: false,
+        },
         {
           key: "includeCopilot",
           label: "列出 Copilot 算力模型",
@@ -1295,4 +1384,5 @@ export const _internal = {
   COPILOT_PREFIX,
   HOST,
   CLIENT_VERSION,
+  imaMetrics,
 }

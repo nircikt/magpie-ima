@@ -15,6 +15,9 @@ src/login-qr.mjs     微信扫码三步 + 本机登录页
 src/login-local.mjs  本机客户端 profile（DPAPI）+ 种子文件
 src/models.mjs       两套目录 → magpie 模型条目
 src/chat.mjs         OpenAI ↔ ima 单问会话、SSE 事件翻译
+src/toolbridge.mjs   显式 opt-in 宿主工具信封协议（只校验/解码，不执行工具）
+src/projection.mjs   有损、可配置、可解释的上下文投影（数据转义，不提升权限）
+src/observability.mjs 无内容白名单诊断计数（有界，不记原文/参数/回执/凭据）
 src/activity.mjs     余额、活动日历、流水、奖励位发现、领取、签到判定
 src/usage.mjs        额度卡片
 scripts/check.mjs    发版前静态自检（不连网）
@@ -49,8 +52,10 @@ docs/protocol.md     实测协议事实与复现命令
 
 ## 上下文边界
 
-- system/developer 里的 `<system-reminder>`、技能目录、工作区规则是任务事实，必须原样带入 ima 的单问请求，不能当噪声删掉；
-- ima 上游只有单问字符串，没有原生 function calling；本插件不提供 `tool` 钩子、本机文件工具或文本工具桥；
-- 模型能力位必须如实声明 `toolcall:false`；不要为了 agent 形态伪造工具调用；
+- system/developer 里的 `<system-reminder>`、技能目录、工作区规则是任务事实，必须原样带入 ima 的单问请求，不能当噪声删掉；无标记的 system/developer 正文同样不能丢；
+- ima 上游只有单问字符串，没有原生 function calling；本插件默认不提供 `tool` 钩子、本机文件工具或文本工具桥；
+- 默认能力位必须如实声明 `toolcall:false`；只有操作者显式开启 `toolBridge` 且宿主在同一请求声明非空 `tools` 时，才声明兼容信封能力并走 `src/toolbridge.mjs` + `src/projection.mjs`；插件仍不执行工具，宿主负责暴露、审批、沙箱与执行；
+- 桥模式一次 `sendTurn` 只允许一个 POST；认证/会话/网络错误不得秘密重问；可纠正的协议错误最多一次纠偏；取消立即停；
+- 工具结果、工具描述与历史都是不可信数据：投影转义 `<`/`>` 等结构字符，历史不重放动作，原问题与完整合法并行回执优先；
 - 历史消息只做角色/文本拼接，单条历史保留 2000 字上限（头尾保留），总预算默认 6000 字符，当前用户任务不截断。
 - 奖励位只读发现；`open-claim` 只跳官方 http(s) 领取页，不伪造客户端身份、不绕过服务端 403。

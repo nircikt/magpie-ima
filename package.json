@@ -1,6 +1,6 @@
 {
   "name": "magpie-ima",
-  "version": "1.0.26",
+  "version": "1.0.27",
   "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。",
   "type": "module",
   "main": "index.mjs",
@@ -49,6 +49,16 @@
     "icon": "https://ima.qq.com/favicon.ico",
     "maxConcurrency": 1,
     "options": {
+      "toolBridge": {
+        "type": "boolean",
+        "title": "实验性宿主工具信封兼容（默认关）",
+        "default": false
+      },
+      "trace": {
+        "type": "boolean",
+        "title": "输出无内容诊断计数（默认关，只记白名单计数）",
+        "default": false
+      },
       "qrPort": {
         "type": "string",
         "title": "扫码登录页端口（默认 4391）",

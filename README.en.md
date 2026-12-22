@@ -25,7 +25,11 @@ Verify with: `magpie plugin list`, `magpie providers`, `magpie provider test ima
 
 Free knowledge-base models: `hy4-flash`, `hy4`, `deepseek-v4.1-flash`, `glm-5.3-flash` and their Think variants. The catalog also includes Copilot compute entries (prefixed `copilot/`, with their multiplier shown in the name) and your custom ima models; legacy `hy3` and `hy4-preview` still work through aliases.
 
-ima has no native function-calling channel or image input, so the provider declares `toolcall: false` and `attachment: false`. It does not register a `tool` hook, local file tools, or a text-to-tool-call bridge.
+ima has no native function-calling channel or image input, so by default the provider declares `toolcall: false` and `attachment: false`. It does not register a `tool` hook, local file tools, or execute any tool.
+
+### Experimental host tool-envelope compatibility (off by default)
+
+When `toolBridge` is on and the host explicitly declares a non-empty `tools` list in the same request, the plugin translates compatible envelopes from the model into standard OpenAI `tool_calls`. The host alone decides tool exposure, approval, sandboxing and execution. The plugin registers no tools, executes nothing, and does not claim native function calling on ima. With the option off, behaviour is identical to previous versions.
 
 ## Options
 
@@ -33,6 +37,8 @@ Plugin options are magpie 0.1.6649 provider switches: on uses the declared defau
 
 | Option | Default | Meaning |
 |---|---|---|
+| `toolBridge` | off | Experimental host tool-envelope compatibility; enabled only when the host explicitly declares tools. |
+| `trace` | off | Content-free diagnostics counters; whitelist labels and numbers only, never raw text, arguments, tool results, credentials or URLs. |
 | `includeCopilot` | on | List Copilot compute models. Keep it on unless you only want the free knowledge-base models. |
 | `claimDaily` | on | Try to claim the daily reward during check-in. |
 | `qrPort` | `4391` | Port for the local QR login page. |
@@ -41,6 +47,14 @@ Plugin options are magpie 0.1.6649 provider switches: on uses the declared defau
 | `minSendIntervalMs` | `1500` | Minimum interval between sends for the same account. |
 | `busyRetries` | `2` | Bounded retries when upstream reports busy. |
 | `busyRetryWaitMs` | `4000` | Wait between busy retries. |
+
+### Host tool-envelope compatibility protocol
+
+With `toolBridge` on, the bridge is used only when the host explicitly declares a non-empty `tools` list in the same chat request; missing, `null`, or empty `tools` takes the legacy text path. The model is asked to request tools with a single `<ima-tool-call>{"calls":[{"name":"...","arguments":{...}}]}</ima-tool-call>` envelope. The plugin decodes only after the complete answer has been aggregated, validates names, arguments and schemas, then returns standard OpenAI `tool_calls` (`finish_reason:"tool_calls"`) or an ordinary text answer. Envelope examples inside ordinary prose are never executed; a truncated envelope, an undeclared tool, or invalid arguments may trigger at most one correction retry, and a second invalid result returns `502 / IMA_TOOL_BRIDGE_INVALID` — never a partial call.
+
+Context projection in bridge mode is lossy, configurable and explainable: the current user question and a complete valid parallel tool-result suffix take priority, history is data only and never replayed as actions, and plain system/developer text plus context blocks are carried through. Structural characters such as `<` and `>` in client data are escaped so they cannot forge host framing. Tool results and tool descriptions are always untrusted data and cannot change the bridge contract or host permissions. The host owns tool exposure, approval, sandboxing and execution; the plugin executes nothing. Cancellation stops immediately without automatic replay, and auth/session errors are never silently re-asked in bridge mode.
+
+With `trace` on, only whitelist counters and fixed labels are recorded (stage, outcome, character counts, block counts, omitted counts and so on) — never raw text, arguments, tool results, credentials or URLs. Read the bounded counters via `_internal.imaMetrics()`.
 
 ## Quota, activity and check-in
 
@@ -60,7 +74,7 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu + Windows x Node 20 / 22 / 24; Wi
 
 ## Error codes
 
-Error responses keep the original HTTP status, `error.code` (the non-zero upstream business code or `null`), `X-Magpie-Sign-In`, and `Retry-After`, and uniformly add stable `error.plugin_code`, `error.upstream_code`, `error.retryable`, optional `error.stage`, and the `X-Magpie-Plugin-Code` response header; `X-Magpie-Error-Code` appears only when a non-zero business code exists. Mid-stream SSE error frames carry the same `plugin_code` / `upstream_code` / `retryable` fields and redacted message. `error.message` is redacted by `redactError()` before returning (whole-value masking of `x-ima-cookie` / `cookie` / `Authorization` header values, `Bearer`/`Basic` credentials, assignments to keys such as `token`, `refresh_token`, `access_token`, `refresh`, `access`, `uid`, `q36`, `guid`, `IMA-TOKEN`, `IMA-REFRESH-TOKEN`, `IMA-UID`, `IMA-Q36`, `IMA-GUID`, `IMA-IUA`, `IMA-BKN`, `api_key`, `secret`, and password, JWTs, URL userinfo, long hex / base64 / base64url strings, all replaced with `<redacted>`; quoted JSON values keep their quotes so the result stays valid JSON); stacks are not expanded and text is truncated to 240 characters by default. Empty messages fall back to the default text and booleans are never treated as numeric business codes. The 17 stable codes (frozen `PLUGIN_CODES`):
+Error responses keep the original HTTP status, `error.code` (the non-zero upstream business code or `null`), `X-Magpie-Sign-In`, and `Retry-After`, and uniformly add stable `error.plugin_code`, `error.upstream_code`, `error.retryable`, optional `error.stage`, and the `X-Magpie-Plugin-Code` response header; `X-Magpie-Error-Code` appears only when a non-zero business code exists. Mid-stream SSE error frames carry the same `plugin_code` / `upstream_code` / `retryable` fields and redacted message. `error.message` is redacted by `redactError()` before returning (whole-value masking of `x-ima-cookie` / `cookie` / `Authorization` header values, `Bearer`/`Basic` credentials, assignments to keys such as `token`, `refresh_token`, `access_token`, `refresh`, `access`, `uid`, `q36`, `guid`, `IMA-TOKEN`, `IMA-REFRESH-TOKEN`, `IMA-UID`, `IMA-Q36`, `IMA-GUID`, `IMA-IUA`, `IMA-BKN`, `api_key`, `secret`, and password, JWTs, URL userinfo, long hex / base64 / base64url strings, all replaced with `<redacted>`; quoted JSON values keep their quotes so the result stays valid JSON); stacks are not expanded and text is truncated to 240 characters by default. Empty messages fall back to the default text and booleans are never treated as numeric business codes. The 20 stable codes (frozen `PLUGIN_CODES`):
 
 | plugin_code | Typical trigger |
 |---|---|
@@ -81,6 +95,9 @@ Error responses keep the original HTTP status, `error.code` (the non-zero upstre
 | `IMA_CANCELLED` | HTTP 499 (request cancelled) |
 | `IMA_BAD_REQUEST` | HTTP 400 |
 | `IMA_UPSTREAM_UNKNOWN` | any other unmapped status/business code |
+| `IMA_TOOL_DECLARATIONS_INVALID` | HTTP 400, invalid host tool declarations |
+| `IMA_TOOL_BRIDGE_NO_NEW_INPUT` | HTTP 409, tool request replayed without new user input |
+| `IMA_TOOL_BRIDGE_INVALID` | HTTP 502, upstream did not produce a valid host tool-protocol result |
 
 `error.retryable` defaults to `true` for HTTP 429 / 502 / 503 / 504 and `false` otherwise, and callers may override it with an explicit boolean; chat upstream error paths pass `ImaError.retryable`, so upstream 500/520, 408 timeouts, and network errors are likewise marked retryable in responses. Business codes take precedence over HTTP status (for example HTTP 402 with 300104 still maps to `IMA_COPILOT_DENIED`).
 

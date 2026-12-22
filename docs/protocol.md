@@ -11,7 +11,7 @@ ima 没有公开 API 文档，这份文件记录的是**本仓库实现所依据
 | 扫码换 token | `POST /cgi-bin/auth_login/login` | `{client_info, account_type:2, code, auth_appid}` |
 | 模型目录 | `POST /cgi-bin/model_manage/get_models` | body `{}` 免费目录 / `{"scene":1}` Copilot 目录 |
 | 开会话 | `POST /cgi-bin/session_logic/init_session` | `session_id` 在**信封顶层**，不在 `data` 里 |
-| 问答（SSE） | POST /cgi-bin/assistant/qa | 一次只收一个 question 字符串；**服务端不记历史**：复用同一 session_id 再问，机器人答「搜不到之前的对话」。多轮上下文必须由客户端把最近几轮拼进 question（见 	ranscript / carryTurns） |
+| 问答（SSE） | POST /cgi-bin/assistant/qa | 一次只收一个 question 字符串；**服务端不记历史**：复用同一 session_id 再问，机器人答「搜不到之前的对话」。多轮上下文必须由客户端把最近几轮拼进 question（见 `transcript` / `carryTurns`） |
 | 算力余额 | `POST /cgi-bin/token_manager/get_balance` | 数字在**信封顶层** |
 | 收入/支出流水 | `POST /cgi-bin/token_manager/get_history` | `{tab:2, page_size:n}` |
 | 活动日历 | `POST /cgi-bin/daily_login_activity/get_activity_info` | 每天一行，带 `status` / `button` / `reward` |
@@ -41,9 +41,23 @@ ima 的问答端点只接受一个 `question` 字符串，没有原生 `tools` /
 
 - 不注册同包 `tool` 钩子，不提供本机文件读写；
 - `config` 静态模型只声明 `tool_call:false`，`provider.models` 动态模型只声明
-  `toolcall:false`，`capabilities.toolcall` 也为 `false`；
+  `toolcall:false`，`capabilities.toolcall` 也为 `false`；仅当操作者显式开启
+  `toolBridge` 且宿主在同一请求声明非空 `tools` 时，`provider.models` 才把
+  `toolcall` / `capabilities.toolcall` 声明为 `true` 并附 `bridge:"host-tool-envelopes"`；
 - 历史里的 `system` / `developer` / 工作区上下文仍按文本带入，但不会把
   `tool_calls` 伪装成 ima 的回答，也不会把文本标记转成客户端的工具调用。
+
+## 实验性宿主工具信封兼容（1.0.27，默认关）
+
+这是**插件侧的兼容协议**，不是 ima 上游新增的原生 function calling：
+
+1. 开启 `toolBridge`、宿主在同一请求显式声明非空 `tools` 且声明通过 `normalizeTools` 闭集 schema 校验才进入桥模式；`tools` 缺省 / `null` / `[]` 完全走旧文本路径。
+2. `projectConversation` 把当前用户问题、完整合法的并行回执、system/developer 正文、去重有界的上下文块和有界历史投影为带标签的 JSON 字符串；结构字符 `<`/`>`/`&`/U+2028/U+2029 转义，历史不重放工具动作，客户端数据不提升为宿主策略。
+3. 上游须在**聚合完整回答后**输出单个 `<ima-tool-call>{"calls":[{"name":"…","arguments":{…}}]}</ima-tool-call>`；普通正文（含信封示例）永不触发工具，半截/畸形信封、未声明工具、参数违规触发至多一次显式纠偏，仍不合法返回 `502 / IMA_TOOL_BRIDGE_INVALID`，不给部分调用。
+4. 合法信封解码为标准 OpenAI `tool_calls`（`finish_reason:"tool_calls"`，同一 nonce 与输出稳定关联 ID）；宿主决定工具暴露、审批、沙箱与执行，插件不执行工具。没有新用户输入却重放 `assistant.tool_calls` 返回 `409 / IMA_TOOL_BRIDGE_NO_NEW_INPUT`。
+5. 桥模式一次 `sendTurn` 只允许一个 POST，认证/会话/网络错误不秘密重问；取消立即停止。`trace` 开启时只记录白名单计数与固定标签，不记录正文、参数、回执、凭据或 URL。
+
+可重放验证：`node --test tests/toolbridge.test.mjs tests/projection.test.mjs tests/observability.test.mjs tests/bridge-e2e.test.mjs`（本地假 ima，不连真实上游）。
 
 ## 错误码
 
@@ -57,6 +71,9 @@ ima 的问答端点只接受一个 `question` 字符串，没有原生 `tools` /
 | 1411 | 该账号不能用这个模型 | 404 |
 | 300104 | Copilot 通道拒绝（实测算力余额 0 / 权益未开通） | 402 + kept，无 Retry-After；提示领取每日福利/充值，免费模型仍可用 |
 | HTTP 403 | 客户端指纹缺失或不匹配（`IMA-Q36` / `IMA-IUA` 与登录态不一致） | 不重放写请求；提示重新扫码/粘贴完整官方 cookie；不锁到次日 |
+| HTTP 400 / `IMA_TOOL_DECLARATIONS_INVALID` | 桥模式下宿主工具声明无效 | 未向上游发送请求；修正声明 |
+| HTTP 409 / `IMA_TOOL_BRIDGE_NO_NEW_INPUT` | 桥模式下没有新的用户输入却重放工具请求 | 宿主补发工具回执或新用户输入，不重放 |
+| HTTP 502 / `IMA_TOOL_BRIDGE_INVALID` | 上游回答不符合宿主工具协议（含一次纠偏后仍无效） | 终局失败，不执行任何部分调用 |
 
 ## Copilot 健康复检（仅余额提示）
 

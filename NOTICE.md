@@ -16,6 +16,7 @@
 | Copilot `robot_type=15` 在算力余额 0 时回 `200 + code 300104` | 2026-12-18 本机账号实测：`get_balance` 总额 0，`init_session`/`qa` 对 `copilot/*` 一律 300104；免费 `robot_type=10000` 正常。映射 402 + kept，见 `docs/protocol.md` |
 | 微信扫码三步流程 | `open.weixin.qq.com/connect/qrconnect` → `connect/qrcode/<uuid>` → `ima.qq.com/cgi-bin/auth_login/login`，全部是公开网页流程 |
 | 登录态存在客户端 `Preferences` 的 `tencent.wxlogin` 段（DPAPI 加密） | 读取本机 profile 的实现见 `src/login-local.mjs` |
+| 宿主工具信封兼容只是本地协议转换，不是 ima 上游能力 | 上游 `assistant/qa` 实测只收单个 `question` 字符串；1.0.27 的 `src/toolbridge.mjs` / `src/projection.mjs` 仅在操作者 opt-in 且宿主显式声明 `tools` 时做文本↔`tool_calls` 转换，默认 `toolcall:false`，不注册 `tool` 钩子、不执行工具；证据为 `tests/bridge-e2e.test.mjs` 的本地假 ima 对照，未宣称真机原生工具调用 |
 
 ## 商标
 

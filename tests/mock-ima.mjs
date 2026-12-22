@@ -119,7 +119,8 @@ export async function startMock(overrides = {}) {
       case "/cgi-bin/assistant/qa": {
         res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" })
         const enc = (s) => res.write(Buffer.from(s, "utf8"))
-        for (const [name, data] of state.qaEvents) {
+        const events = typeof state.qaEvents === "function" ? state.qaEvents(state.calls.length, body) : state.qaEvents
+        for (const [name, data] of events) {
           enc(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
         }
         return res.end()

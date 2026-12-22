@@ -23,9 +23,12 @@ const EXPECTED_CODES = [
   "IMA_CANCELLED",
   "IMA_BAD_REQUEST",
   "IMA_UPSTREAM_UNKNOWN",
+  "IMA_TOOL_DECLARATIONS_INVALID",
+  "IMA_TOOL_BRIDGE_NO_NEW_INPUT",
+  "IMA_TOOL_BRIDGE_INVALID",
 ]
 
-test("PLUGIN_CODES：17 个稳定码、冻结且无重复", () => {
+test("PLUGIN_CODES：20 个稳定码、冻结且无重复", () => {
   assert.ok(Object.isFrozen(PLUGIN_CODES))
   assert.deepEqual([...PLUGIN_CODES], EXPECTED_CODES)
   assert.equal(new Set(PLUGIN_CODES).size, EXPECTED_CODES.length)

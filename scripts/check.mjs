@@ -191,9 +191,35 @@ if (toolsExport || pkg.files?.includes("tools.mjs") || /ImaToolsPlugin/.test(rea
 
 const indexText = read("index.mjs")
 if (/\btool:\s*/.test(indexText) || /createImaFileTools/.test(indexText) || existsSync(join(ROOT, "src", "file-tools.mjs"))) {
-  fail("工具桥", "provider 不应注册 tool 钩子、文件工具或文本工具桥")
+  fail("tool 钩子", "provider 不应注册 tool 钩子或文件工具")
 } else {
-  ok("工具桥", "未注册 tool 钩子 / 文件工具")
+  ok("tool 钩子", "未注册 tool 钩子 / 文件工具")
+}
+
+// 显式 opt-in 的宿主工具信封兼容：只是模型协议转换，不注册工具、不执行工具。
+const bridgeFiles = ["src/toolbridge.mjs", "src/projection.mjs", "src/observability.mjs"]
+const bridgePresent = bridgeFiles.every((f) => existsSync(join(ROOT, f)))
+const bridgePure = bridgePresent && bridgeFiles.every((f) => {
+  const text = read(f)
+  return !/\bfetch\s*\(|node:child_process|node:fs|require\s*\(/.test(text)
+})
+const optInGuarded = /boolOption\("toolBridge",\s*false\)/.test(indexText) && /boolOption\("trace",\s*false\)/.test(indexText)
+if (!bridgePresent || !bridgePure || !optInGuarded) {
+  fail("显式 opt-in 工具桥", "四个模块需齐全、纯协议/计量且默认关闭")
+} else {
+  ok("显式 opt-in 工具桥", "默认关闭；协议/投影/计数模块无网络、进程或文件系统能力")
+}
+const offPlugin = await ImaPlugin({ magpie: { option: () => false } })
+const onPlugin = await ImaPlugin({ magpie: { option: (_p, key) => key === "toolBridge" } })
+const cfgOff = {}
+offPlugin.config(cfgOff)
+const offModels = Object.values(cfgOff.provider?.ima?.models ?? {})
+const onModels = Object.values(await onPlugin.provider.models(null, { auth: null }))
+if (offModels.every((m) => m.tool_call === false && m.toolcall === undefined && m.capabilities?.toolcall === false) &&
+    onModels.length > 0 && onModels.every((m) => m.toolcall === true && m.capabilities?.toolcall === true && m.bridge === "host-tool-envelopes")) {
+  ok("能力位 opt-in 一致", "默认 toolcall=false；显式开启才声明兼容信封能力")
+} else {
+  fail("能力位 opt-in 一致", "模型能力与 opt-in 开关不一致")
 }
 
 // 汇报

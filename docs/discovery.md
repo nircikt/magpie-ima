@@ -23,6 +23,7 @@
 | 奖励位发现 | `activity_tab/query_res_slots`（及 `_nl`），只读 `slot_data` | verified |
 | 活动列表只读发现 | `activity_tab/get_available_activities`（及 `_nl`）：2026-12-19 活体返回 `code:0` + `activities:[{activity_id,activity_type,status,user_type,need_red_dot,rule,infos:{0:{entrance_text,jump_type,jump_url},…}}]` | verified |
 | 静态兜底目录 | 与 live 免费 8 模型同步：hy4-flash/hy4/deepseek-v4.1-flash/glm-5.3-flash 及 Think；legacy hy3/hy4-preview 走别名 | verified |
+| 宿主工具信封兼容（opt-in） | 1.0.27 本地协议转换：`src/toolbridge.mjs` + `src/projection.mjs` + `src/observability.mjs`，`tests/bridge-e2e.test.mjs` 对照假 ima 全绿；默认关，宿主负责工具执行 | verified（本地协议）/ candidate（真机工具链端到端） |
 
 ## 候选与边界
 
@@ -34,7 +35,7 @@
 | embeddings / rerank | candidate：未发现独立端点 | 不暴露到 chat 模型列表 |
 | OpenAI Responses / Anthropic Messages / Gemini | unsupported：ima 不是这些协议 | 只由 `assistant/qa` 适配层翻译 |
 | WebSocket / AG-UI / 私有 RPC | candidate：未见公开入口 | 若后续抓包发现，另建协议适配器 |
-| 原生 tools / function calling | unsupported：问答仅收单字符串 | `toolcall:false`，不伪造文本工具桥 |
+| 原生 tools / function calling | unsupported：问答仅收单字符串 | 默认 `toolcall:false`；opt-in 兼容信封不是上游原生工具调用 |
 | 会话历史读取 | candidate：`session_logic/get_session` 路由存在，需有效 session_id 验形状 | 当前仍由客户端拼历史，不默认启用 |
 | 每日福利 `check_in` | verified：`{"type":1}` + 有效宿主登录态 HTTP 200 `code:0`、`reward_received:50`；重复 `code:1002` | 宿主签到与卡片「立即签到」直接领取，流水复核到账 |
 | 周奖励 / 连签奖励领取 | unsupported：日历有明确的连签/周奖励行（如 `连续7天签到解锁`）可只读看到，但 `check_in` `type:2`（WeeklyBonus）未验证 | 只读呈现日历行，不调用 `type:2`，不自动领 |

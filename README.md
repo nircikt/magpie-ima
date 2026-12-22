@@ -25,7 +25,11 @@ magpie plugin login ima
 
 免费知识库模型：`hy4-flash`、`hy4`、`deepseek-v4.1-flash`、`glm-5.3-flash` 及其 Think 变体。目录还包含 Copilot 算力模型（前缀 `copilot/`，名称带倍率）和你的 ima 自定义模型；旧版 `hy3`、`hy4-preview` 仍可通过别名使用。
 
-ima 没有原生 function calling 通道，也不支持图片输入，因此 provider 声明 `toolcall: false` 和 `attachment: false`；不注册 `tool` 钩子、不提供本机文件工具，也不做文本转工具调用桥。
+ima 没有原生 function calling 通道，也不支持图片输入，因此默认 provider 声明 `toolcall: false` 和 `attachment: false`；不注册 `tool` 钩子、不提供本机文件工具，也不执行任何工具。
+
+### 实验性宿主工具信封兼容（默认关）
+
+开启 `toolBridge` 且宿主在同一请求里显式声明非空 `tools` 时，插件会把模型输出的兼容信封翻译成标准 OpenAI `tool_calls`；工具暴露、审批、沙箱与执行完全由宿主决定。插件本身不注册工具、不执行工具，也不宣称 ima 上游原生支持 function calling。默认关闭时行为与旧版完全一致。
 
 ## 选项
 
@@ -33,6 +37,8 @@ ima 没有原生 function calling 通道，也不支持图片输入，因此 pro
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
+| `toolBridge` | 关 | 实验性宿主工具信封兼容；仅宿主显式声明工具时才启用。 |
+| `trace` | 关 | 输出无内容诊断计数；只记白名单计数与固定标签，不记原文、参数、回执、凭据或 URL。 |
 | `includeCopilot` | 开 | 列出 Copilot 算力模型。除非你只需要免费知识库模型，否则保持开启。 |
 | `claimDaily` | 开 | 签到时尝试领取每日福利。 |
 | `qrPort` | `4391` | 本地扫码登录页端口。 |
@@ -41,6 +47,14 @@ ima 没有原生 function calling 通道，也不支持图片输入，因此 pro
 | `minSendIntervalMs` | `1500` | 同账号最小发问间隔毫秒数。 |
 | `busyRetries` | `2` | 上游繁忙时的有界重试次数。 |
 | `busyRetryWaitMs` | `4000` | 繁忙重试间隔毫秒数。 |
+
+### 宿主工具信封兼容协议
+
+开启 `toolBridge` 后，只有宿主在同一 chat 请求里显式声明非空 `tools` 才会走桥；`tools` 缺省、为 `null` 或空数组时完全走旧文本路径。模型被要求以单个 `<ima-tool-call>{"calls":[{"name":"...","arguments":{...}}]}</ima-tool-call>` 信封请求工具；插件在聚合完整回答后才解码，校验名称、参数与 schema，再返回标准 OpenAI `tool_calls`（`finish_reason:"tool_calls"`）或普通文本终答。普通正文里出现信封示例不会执行；半截信封、未声明工具、参数违规最多触发一次纠偏重发，仍不合规则返回 `502 / IMA_TOOL_BRIDGE_INVALID`，绝不给部分调用。
+
+桥模式下的上下文投影是有损、可配置且可解释的：当前用户问题与完整合法的并行工具回执优先，历史只作数据不重放动作，system/developer 的无标记正文与上下文块都会带入；客户端数据里的 `<`、`>` 等结构字符被转义，不能被用来伪造宿主帧。工具结果和工具描述始终是不可信数据，不能改变桥协议或宿主权限。宿主负责工具暴露、审批、沙箱与执行；插件不执行工具。取消立即停止且不自动重发；认证或会话错误也不会在桥模式里秘密重问。
+
+`trace` 开启后只记录白名单计数与固定标签（请求阶段、结果、字符数、块数、省略数等），不记录正文、参数、回执、凭据或 URL。诊断计数通过 `_internal.imaMetrics()` 只读查看。
 
 ## 额度、活动与签到
 
@@ -60,7 +74,7 @@ CI（`.github/workflows/ci.yml`）矩阵为 Ubuntu + Windows × Node 20 / 22 / 2
 
 ## 错误码
 
-错误响应保留原 HTTP 状态、`error.code`（非零上游业务码或 `null`）、`X-Magpie-Sign-In`、`Retry-After`，并统一增加稳定字段 `error.plugin_code`、`error.upstream_code`、`error.retryable`、可选 `error.stage` 与响应头 `X-Magpie-Plugin-Code`；`X-Magpie-Error-Code` 仅在存在非零业务码时出现。流中 SSE 错误帧同样带 `plugin_code` / `upstream_code` / `retryable` 并对 message 脱敏。`error.message` 在返回前经 `redactError()` 脱敏（整段遮蔽 `x-ima-cookie` / `cookie` / `Authorization` 头值（含 `Authorization:` 后的 Bearer 值）、`Bearer`/`Basic` 凭据、`token` / `refresh_token` / `access_token` / `refresh` / `access` / `uid` / `q36` / `guid` / `IMA-TOKEN` / `IMA-REFRESH-TOKEN` / `IMA-UID` / `IMA-Q36` / `IMA-GUID` / `IMA-IUA` / `IMA-BKN` / `api_key` / `secret` / `password` 等键值赋值、JWT、URL 用户信息、长 hex / base64 / base64url 串，统一替换为 `<redacted>`；JSON 里被引号包住的值保留引号，脱敏后仍是合法 JSON），不展开 stack，默认截断到 240 字符；空消息回落默认文案，布尔值不当数字业务码。17 个稳定码（冻结的 `PLUGIN_CODES`）：
+错误响应保留原 HTTP 状态、`error.code`（非零上游业务码或 `null`）、`X-Magpie-Sign-In`、`Retry-After`，并统一增加稳定字段 `error.plugin_code`、`error.upstream_code`、`error.retryable`、可选 `error.stage` 与响应头 `X-Magpie-Plugin-Code`；`X-Magpie-Error-Code` 仅在存在非零业务码时出现。流中 SSE 错误帧同样带 `plugin_code` / `upstream_code` / `retryable` 并对 message 脱敏。`error.message` 在返回前经 `redactError()` 脱敏（整段遮蔽 `x-ima-cookie` / `cookie` / `Authorization` 头值（含 `Authorization:` 后的 Bearer 值）、`Bearer`/`Basic` 凭据、`token` / `refresh_token` / `access_token` / `refresh` / `access` / `uid` / `q36` / `guid` / `IMA-TOKEN` / `IMA-REFRESH-TOKEN` / `IMA-UID` / `IMA-Q36` / `IMA-GUID` / `IMA-IUA` / `IMA-BKN` / `api_key` / `secret` / `password` 等键值赋值、JWT、URL 用户信息、长 hex / base64 / base64url 串，统一替换为 `<redacted>`；JSON 里被引号包住的值保留引号，脱敏后仍是合法 JSON），不展开 stack，默认截断到 240 字符；空消息回落默认文案，布尔值不当数字业务码。20 个稳定码（冻结的 `PLUGIN_CODES`）：
 
 | plugin_code | 典型触发 |
 |---|---|
@@ -81,8 +95,13 @@ CI（`.github/workflows/ci.yml`）矩阵为 Ubuntu + Windows × Node 20 / 22 / 2
 | `IMA_CANCELLED` | HTTP 499（请求被取消） |
 | `IMA_BAD_REQUEST` | HTTP 400 |
 | `IMA_UPSTREAM_UNKNOWN` | 其它未映射状态/业务码 |
+| `IMA_TOOL_DECLARATIONS_INVALID` | HTTP 400，宿主工具声明无效 |
+| `IMA_TOOL_BRIDGE_NO_NEW_INPUT` | HTTP 409，没有新用户输入却重放工具请求 |
+| `IMA_TOOL_BRIDGE_INVALID` | HTTP 502，上游没有给出符合宿主工具协议的结果 |
 
 `error.retryable` 默认在 HTTP 429 / 502 / 503 / 504 时为 `true`，否则为 `false`，调用方可用显式布尔值覆盖；chat 上游错误路径会传入 `ImaError.retryable`，所以上游 500/520、408 超时与网络错误在响应里同样标为可重试。业务码优先于 HTTP 状态（例如 402 带 300104 仍归 `IMA_COPILOT_DENIED`）。
+
+1.0.27 起新增三个桥模式稳定码：`IMA_TOOL_DECLARATIONS_INVALID`（HTTP 400，宿主工具声明无效）、`IMA_TOOL_BRIDGE_NO_NEW_INPUT`（HTTP 409，没有新用户输入却重放工具请求）、`IMA_TOOL_BRIDGE_INVALID`（HTTP 502，上游没有给出符合宿主工具协议的结果）。稳定码总数为 20。
 
 ## 故障排查
 

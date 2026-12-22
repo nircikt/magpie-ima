@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 1.0.27 — 2026-12-23
+
+- **显式 opt-in 宿主工具信封兼容**：新增 `toolBridge`（默认关）与 `trace`（默认关）两个 provider 选项，并在 `package.json` / `auth.options` 对齐默认值。只有宿主在同一请求显式声明非空 `tools` 且声明通过闭集 schema 校验时才启用桥；静态 `config` 保持 `tool_call:false`，默认动态目录保持 `toolcall:false`，opt-in 才声明 `toolcall:true` + `bridge:"host-tool-envelopes"`。插件不注册 `tool` 钩子、不执行工具，宿主负责暴露、审批、沙箱与执行。
+- **协议与稳定性**：新增 `src/toolbridge.mjs`（`normalizeTools` 去重/冲突拒绝/闭集 schema、单包严格解码、参数 schema 校验、一次可纠正重发、标准 JSON/SSE `tool_calls`），`src/projection.mjs`（当前问题与完整并行回执优先、可配置有界投影、无标记 system/developer 正文不丢、结构字符转义、历史不重放动作）与 `src/observability.mjs`（白名单无内容有界计数）。桥模式一次 `sendTurn` 只允许一个 POST，取消立即停，不秘密重问；旧文本路径保持原行为。
+- **可观测性与错误码**：`streamOpenAI` / `aggregateOpenAI` 增加无内容 `onEvent` 回调，桥与旧路径均记录阶段/结果/字符与省略计数；`PLUGIN_CODES` 从 17 扩到 20，新增 `IMA_TOOL_DECLARATIONS_INVALID` / `IMA_TOOL_BRIDGE_NO_NEW_INPUT` / `IMA_TOOL_BRIDGE_INVALID`，稳定码与 `X-Magpie-Plugin-Code` 一致。
+- **测试与文档**：新增 `tests/toolbridge.test.mjs`、`tests/projection.test.mjs`、`tests/observability.test.mjs`、`tests/chat-observability.test.mjs`、`tests/bridge-e2e.test.mjs`（本地假 ima 对照）；`scripts/check.mjs` 增加 opt-in 守卫与能力位一致性检查（29 项）；README 中英文、AGENTS、NOTICE、protocol、discovery 同步。
+
 ## 1.0.26 — 2026-12-20
 
 - **结构化错误与脱敏**：新增 `src/errors.mjs`（17 个冻结稳定码、`errorPayload` / `redactError` / `pluginCodeFor`）。HTTP 与流中 SSE 错误帧统一带 `plugin_code` / `upstream_code` / `retryable` / 可选 `stage`，消息先脱敏；chat 上游路径透传 `ImaError.retryable`。600001 按文案区分登录失效与瞬态繁忙（繁忙→`IMA_RATE_LIMITED`，不再误标 `IMA_AUTH_EXPIRED`）。脱敏补裸 `refresh` / `access` / `uid` / `q36` / `guid` 与 `IMA-UID/Q36/GUID/IUA/TOKEN/REFRESH-TOKEN` cookie 字段；JSON 内带引号的 cookie 值脱敏后保留引号仍是合法 JSON；空消息回落默认文案，布尔值不当数字业务码。
