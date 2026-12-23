@@ -13,6 +13,10 @@ export function tokenDigest(value) {
 export function accountIdentity(account) {
   const uid = clean(account?.uid)
   if (uid) return `uid:${uid.slice(0, 80)}`
+  // 宿主记录里已经有的稳定身份（uid 或 refresh 指纹）优先于「当前这张 access」：
+  // 续期换票后还是同一个账号，缓存键不该整份作废。
+  const stable = clean(account?.accountId)
+  if (stable) return `acc:${tokenDigest(stable)}`
   const secret = clean(account?.access) || clean(account?.refresh)
   return secret ? `tok:${tokenDigest(secret)}` : "anon"
 }

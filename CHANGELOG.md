@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 1.0.28 — 2026-12-24
+
+术轮主题：上游拒答与「答非所问」，外加两份独立审计确认的真 bug。
+
+- **上游单问重构（`src/prompting.mjs` 新增）**：ima 只有一个 `question` 字符串，规则/上下文/历史/问题全挤在里面。现在固定为「背景规则 → 客户端上下文 → 历史 → 【当前问题】」四段，问题永远最后并带标签；`instructionMode` 默认 `filtered`，只把规则当背景并去掉「不许拒绝 / 无限制模式 / 无视限制 / 全权限」这类越权式指令行（`full` 原样、`off` 不发）；规则与上下文各自限长（默认 4000 / 2000 字），省略处显式标注字数。
+- **拒答兜底**：回答像上游内容层拒答（短、无代码围栏、明确说不能做）时，去掉背景规则用同一问题重问一次。非流式直接比对择优；流式新增 `gatedOpenAI` 缓冲门（默认 600 字，越过门槛即转为常规流式），重问没更好就原样返回第一次的回答 —— 上游原话不被吞掉。免费模型默认做（不扣费），Copilot 默认不做（按倍率扣两遍算力），可用 `refusalRetryCopilot` 打开。
+- **实测结论（写进 `docs/refusal.md`）**：拒答由**任务文本**触发，规则文本是放大器。同一句「绕过登录校验」在 8 个免费模型（hy4 / hy4-flash / hy4-think / hy4-flash-think / deepseek-v4.1-flash(-think) / glm-5.3-flash(-think)）上全部拒答；只发规则不拒答中性问题，但模型会先顶回此类设定。因此插件的定位是「不自己制造拒答 + 把真拒答如实标出来」，不承诺绕过上游内容策略。
+- **宿主崩溃修复（审计实证，均为未鉴权可触发）**：本地扫码登录页对畸形请求目标（`GET http://[::1 HTTP/1.1`）直接 `new URL` 抛错 → async 监听器未捕获 → **整个 magpie 进程退出**；现在请求解析包 try、外层再兜一层 400。`openBrowser` 的 `spawn` 没有 `error` 监听，ENOENT 时 `Unhandled 'error' event` 同样带走宿主；已补监听。登录状态机加绝对期限并在 `wait()` 超时自清理，`close()` 断开 keep-alive 连接。
+- **续期锁重做**：持锁期间心跳刷新 mtime（`staleMs` 只衡量「心跳停多久」），死持有者 1 秒级接手，活着的慢持有者不再被抢（`maxConcurrent=1` 实测）；默认 `timeoutMs=30s / staleMs=10s`（原来 15s/60s，进程崩了要等 45 秒才有人接手）；按账号分锁，A 账号慢续期不再堵 B；超时错误带持有者 pid。
+- **续期日志不再被覆盖**：`journalReadResult()` 区分「文件不存在」与「读不出来」；读失败时先隔离成 `.corrupt-<时间戳>` 再继续写（字节保留），不再用空集 read-modify-write 抹掉别的账号的回滚记录；写入加 `fsync` 再 rename；`journalPut` 失败会在 `index.mjs` 记 warn。
+- **其余审计修复**：`activityGrants` 排除「每日福利/登录福利」，同一笔算力不再在卡片上算两次；`isClaimableDay` 认 `status=4`（待解锁）为不可领，不再对没开的窗口发非幂等写请求；活动日历缓存带日期（跨零点不再把昨天「今日已领」当今天）；`applyTokens` 改用 `withCookieField`（`$&` 不再被展开、缺字段会追加）；`accountOf` 对「access 是 JSON 但没 token」的坏记录返回 null 而不是把整段 JSON 当 bearer；`accountIdentity` 优先用稳定 `accountId`（续期换票不再让整账号缓存作废）；`cap()` 退化成真 LRU；`readBalance` / `readHistory` / `readActivity` 透传宿主 `signal`；`projection.taskOf` 改用权威 `taskText`（生成型上下文消息不再顶替用户问题）；观测白名单补 `instructionOmitted` / `instructionDroppedLines`。
+- **测试**：新增 `tests/refusal-guard.test.mjs` 14 条（段落顺序/过滤/预算/拒答判据/非流式重问/流式门/关掉门/关掉重问）；全量 303/303，`check` 29/29。
+- **仍未修（已记录，见 README「上游拒答」与 `docs/refusal.md`）**：`readRewardSlots` / `readAvailableActivities` 的形状不认识时仍折叠成 `[]`（应为读不到）；`normalizeDayRow` 的 `date` 会压过 `top`；种子文件在 Windows 上是明文凭据（DPAPI 只用在续期日志上）；续期日志仍走同步 PowerShell（约 270ms，阻塞事件循环）。
+
 ## 1.0.27 — 2026-12-23
 
 - **显式 opt-in 宿主工具信封兼容**：新增 `toolBridge`（默认关）与 `trace`（默认关）两个 provider 选项，并在 `package.json` / `auth.options` 对齐默认值。只有宿主在同一请求显式声明非空 `tools` 且声明通过闭集 schema 校验时才启用桥；静态 `config` 保持 `tool_call:false`，默认动态目录保持 `toolcall:false`，opt-in 才声明 `toolcall:true` + `bridge:"host-tool-envelopes"`。插件不注册 `tool` 钩子、不执行工具，宿主负责暴露、审批、沙箱与执行。

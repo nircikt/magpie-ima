@@ -197,7 +197,7 @@ if (/\btool:\s*/.test(indexText) || /createImaFileTools/.test(indexText) || exis
 }
 
 // 显式 opt-in 的宿主工具信封兼容：只是模型协议转换，不注册工具、不执行工具。
-const bridgeFiles = ["src/toolbridge.mjs", "src/projection.mjs", "src/observability.mjs"]
+const bridgeFiles = ["src/toolbridge.mjs", "src/projection.mjs", "src/observability.mjs", "src/prompting.mjs"]
 const bridgePresent = bridgeFiles.every((f) => existsSync(join(ROOT, f)))
 const bridgePure = bridgePresent && bridgeFiles.every((f) => {
   const text = read(f)

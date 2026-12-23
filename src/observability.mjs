@@ -14,6 +14,7 @@ const NUMBERS = new Set([
   "developerMessages", "otherMessages", "contextBlocks", "selectedBlocks",
   "droppedBlocks", "stableBlocks", "volatileBlocks", "images",
   "historyTurns", "droppedTurns", "historyOmittedChars", "historyImages",
+  "instructionOmitted", "instructionDroppedLines",
   "attempt", "retry", "status", "elapsedMs", "ttftMs", "bytes", "tools",
   "calls", "invalid", "count",
 ])

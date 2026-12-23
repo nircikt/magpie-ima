@@ -60,12 +60,14 @@ import {
   contextText,
   conversationOf,
   errorResponse,
+  gatedOpenAI,
   isContextMessage,
   lastUser,
   streamOpenAI,
   systemText,
   transcript,
 } from "./src/chat.mjs"
+import { INSTRUCTION_MODES, composeOpening, looksLikeRefusal } from "./src/prompting.mjs"
 import { buildCatalog, staticModels } from "./src/models.mjs"
 import { initSession, ask, readModels, refreshToken } from "./src/endpoints.mjs"
 import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCache, invalidateHistoryCache, isClaimableSlot, readActivity, readBalance, readHistory, readRewardSlots, summarizeCheckin, todayGrants } from "./src/activity.mjs"
@@ -234,6 +236,17 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   const toolBridgeEnabled = boolOption("toolBridge", false)
   const observer = createObserver({ trace: boolOption("trace", false), log: (message, level) => log(message, level) })
 
+  // 上游只有「一个 question 字符串」：客户端规则、上下文、历史、问题全挤在这一个
+  // 字段里，内容安全层读的也正是它。默认模式是 filtered —— 去掉越权式指令行并给
+  // 每段预算；写 full 就完全按原样发（旧行为），写 off 就只发历史与问题。
+  const instructionMode = (() => {
+    const raw = String(option("instructionMode", "filtered") ?? "").trim().toLowerCase()
+    return INSTRUCTION_MODES.includes(raw) ? raw : "filtered"
+  })()
+  const refusalRetry = boolOption("refusalRetry", true)
+  // Copilot 模型按倍率扣算力：重问一次就是扣两遍，默认不替用户做这个决定。
+  const refusalRetryCopilot = boolOption("refusalRetryCopilot", false)
+
   const numOption = (key, fallback) => {
     const raw = option(key, fallback)
     // 0.1.6649 provider options are switches: magpie.option returns true/false,
@@ -316,6 +329,7 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     const key = `${accountKeyOf(account)}|${tokenDigest(account.refresh)}`
     let p = refreshing.get(key)
     if (!p) {
+      // 每账号一把锁：A 账号的慢续期不该把 B 账号挡在门外。
       p = withHostLock(async (stored) => withRefreshLock(async () => {
         // 锁内重读宿主记录：如果别的进程已经轮换了 access，直接收养。
         const current = accountOf(stored)
@@ -323,13 +337,15 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         const pending = pendingFor(account)
         if (pending) return pending.next
         return await refreshToken(account, { fetchImpl })
-      }))
+      }, { key: accountKeyOf(account) }))
         .then(async (next) => {
           // 先落库再让后续请求读到新记录；否则刷新完成后、写回前的窗口里
           // 第二个请求会拿已作废的 refresh_token 再续一次。
           if (save) {
             // durable-before-ack：先写加密 journal，再写宿主；宿主成功才删 journal。
-            journalPut(accountKeyOf(account), account, next)
+            if (!journalPut(accountKeyOf(account), account, next)) {
+              log("ima 续期日志写入失败：轮换后的凭据没有落盘兜底（宿主写回失败就只能重新登录）", "warn")
+            }
             await persist(next, account)
           }
           // token 轮换后同账号的余额/日历/会话/目录都可能换了权限，整账号失效。
@@ -584,6 +600,17 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       carried: transcript(chat.messages, index, numOption("carryTurns", SESSION_CARRY_TURNS)),
       contexts: contextText(chat.messages),
     }
+    // 规则/上下文/历史/问题拼成上游那唯一一个 question。问题固定放最后并带标签，
+    // 否则模型会顺着规则续写（表现就是「只回人设、答非所问」）。
+    const compose = (parts = legacy) => composeOpening({
+      instructions: parts?.instructions ?? "",
+      contexts: parts?.contexts ?? "",
+      carried: parts?.carried ?? "",
+      question: text,
+      instructionMode,
+      instructionChars: numOption("instructionChars", 4000),
+      contextChars: numOption("contextChars", 2000),
+    })
 
     try {
       const toolSignal = signal
@@ -629,14 +656,51 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         observer.emit("request", { stage: "bridge", outcome: "completed", calls: decoded.kind === "calls" ? decoded.calls.length : 0, finish: completion.choices[0].finish_reason })
         return completionToSSE(completion, { raw: wantsStream })
       }
-      observer.emit("request", { stage: "chat", outcome: "attempt", stream: wantsStream, chars: text.length, carriedChars: legacy.carried.length, contextChars: legacy.contexts.length })
-      const res = await sendTurn(account, { model, question: text, conv, instructions: legacy.instructions, carried: legacy.carried, contexts: legacy.contexts, signal: toolSignal })
+      const prompt = compose()
+      observer.emit("request", { stage: "prompt", outcome: "composed", chars: prompt.text.length,
+        instructionChars: prompt.meta.instructionChars, instructionOmitted: prompt.meta.instructionOmitted,
+        instructionDroppedLines: prompt.meta.instructionDroppedLines, contextChars: prompt.meta.contextChars,
+        historyChars: prompt.meta.historyChars, questionChars: prompt.meta.questionChars })
+      observer.emit("request", { stage: "chat", outcome: "attempt", stream: wantsStream, chars: prompt.meta.questionChars, carriedChars: prompt.meta.historyChars, contextChars: prompt.meta.contextChars })
+      const res = await sendTurn(account, { model, question: prompt.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
       const onEvent = (ev) => observer.emit("request", { stage: "chat", stream: wantsStream, ...ev })
-      if (!wantsStream) {
-        const data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
-        return new Response(JSON.stringify(data), { headers: { "content-type": "application/json; charset=utf-8" } })
+      // 拒答兜底：去掉背景规则重问一次（历史保留）。免费模型不扣费；Copilot 会扣
+      // 两遍算力，所以默认只有显式打开 refusalRetryCopilot 才动它。
+      const hasBackground = !!(legacy.instructions || legacy.contexts)
+      const canRefusalRetry = refusalRetry && hasBackground && (model.free === true || refusalRetryCopilot)
+      const retryTurn = async () => {
+        const lean = compose({ carried: legacy.carried })
+        return await sendTurn(account, { model, question: lean.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
       }
-      return streamOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+      if (!wantsStream) {
+        let data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+        let retried = false
+        if (canRefusalRetry && !toolSignal?.aborted && looksLikeRefusal(data?.choices?.[0]?.message?.content)) {
+          observer.emit("request", { stage: "chat", outcome: "refusal_retry", reason: "refusal" })
+          try {
+            const again = await aggregateOpenAI(await retryTurn(), modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+            const better = again?.choices?.[0]?.message?.content ?? ""
+            if (better && !looksLikeRefusal(better)) { data = again; retried = true }
+          } catch {}
+        }
+        return new Response(JSON.stringify(data), {
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            ...(retried ? { "x-magpie-ima-refusal-retry": "dropped-background" } : {}),
+            ...(looksLikeRefusal(data?.choices?.[0]?.message?.content) ? { "x-magpie-ima-upstream-refusal": "1" } : {}),
+          },
+        })
+      }
+      if (!canRefusalRetry) return streamOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+      return gatedOpenAI(res, modelId, {
+        signal: toolSignal,
+        idleMs,
+        includeReasoning: !!model.thinking,
+        gateChars: numOption("refusalGateChars", 600),
+        retry: retryTurn,
+        onEvent,
+        onRetry: (info) => observer.emit("request", { stage: "chat", outcome: "refusal_retry", reason: info?.reason, chars: Number(info?.chars) || 0 }),
+      })
     } catch (e) {
       observer.emit("request", { stage: e?.stage || "chat", outcome: "error",
         reason: e?.cancelled || e?.name === "AbortError" || signal?.aborted ? "cancelled" : e?.timeout ? "timeout" : e?.network ? "network"
@@ -968,6 +1032,43 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           label: "限流内部重试等待（毫秒）",
           description: "（默认 4000；宿主开关：开=默认，关=0）上游 code3 约 5-10s 自愈；内部重试前的等待。",
           default: 4000,
+        },
+        {
+          key: "instructionMode",
+          label: "客户端规则怎么发给上游",
+          description:
+            "filtered（默认）：只把规则当背景发，并去掉「不许拒绝 / 无限制模式 / 无视限制 / 全部权限」这类越权式指令行；full：完全按原样发（上游内容安全层更容易拒答）；off：不发规则，只发历史与当前问题。",
+          default: "filtered",
+        },
+        {
+          key: "instructionChars",
+          label: "每轮规则字符预算",
+          description: "（默认 4000；0 不限）头尾保留、中间省略并标注省略字数。上游只有一个 question 字段，规则越长越容易把问题淹没。",
+          default: 4000,
+        },
+        {
+          key: "contextChars",
+          label: "每轮上下文摘录字符预算",
+          description: "（默认 2000；0 不限）客户端 reminder / 技能目录这类块的长度上限。",
+          default: 2000,
+        },
+        {
+          key: "refusalRetry",
+          label: "被拒答时去掉规则重问一次",
+          description: "（默认开，仅免费模型）回答像上游内容层拒答（短、无代码、明确说不能做）时，丢掉背景规则用同一问题再问一次；重问没更好就原样返回第一次的回答。",
+          default: true,
+        },
+        {
+          key: "refusalRetryCopilot",
+          label: "Copilot 模型也做拒答重问",
+          description: "（默认关）Copilot 按倍率扣算力，重问等于扣两遍；确认能承担再打开。",
+          default: false,
+        },
+        {
+          key: "refusalGateChars",
+          label: "流式拒答门缓冲（字）",
+          description: "（默认 600；0 关闭）流式请求先缓冲到这么多字再开始转发，用来在把拒答发给客户端之前改问一次。关掉后流式首字更快，但拒答无法兜底。",
+          default: 600,
         },
       ],
 

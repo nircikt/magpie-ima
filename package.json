@@ -1,6 +1,6 @@
 {
   "name": "magpie-ima",
-  "version": "1.0.27",
+  "version": "1.0.28",
   "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。",
   "type": "module",
   "main": "index.mjs",
@@ -98,6 +98,36 @@
         "type": "number",
         "title": "限流内部重试等待毫秒（默认 4000）",
         "default": 4000
+      },
+      "instructionMode": {
+        "type": "string",
+        "title": "客户端规则发给上游的方式：filtered（默认，过滤越权式指令行）/ full（原样）/ off（不发）",
+        "default": "filtered"
+      },
+      "instructionChars": {
+        "type": "string",
+        "title": "每轮最多带多少字客户端规则（默认 4000，0 不限）",
+        "default": "4000"
+      },
+      "contextChars": {
+        "type": "string",
+        "title": "每轮最多带多少字客户端上下文摘录（默认 2000，0 不限）",
+        "default": "2000"
+      },
+      "refusalRetry": {
+        "type": "boolean",
+        "title": "被上游内容层拒答时，去掉背景规则重问一次（默认开，仅免费模型）",
+        "default": true
+      },
+      "refusalRetryCopilot": {
+        "type": "boolean",
+        "title": "Copilot 模型也允许拒答重问（默认关：会扣两遍算力）",
+        "default": false
+      },
+      "refusalGateChars": {
+        "type": "string",
+        "title": "流式拒答门缓冲字数（默认 600，0 关闭）",
+        "default": "600"
       }
     }
   }

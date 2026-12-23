@@ -14,6 +14,7 @@ import { randomBytes } from "node:crypto"
 import { CARRY_CHAR_BUDGET, COPILOT_DENIED_CODE, COPILOT_DENIED_HINT } from "./constants.mjs"
 import { errorPayload } from "./errors.mjs"
 import { ImaError, numericLike } from "./http.mjs"
+import { looksLikeRefusal } from "./prompting.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
 const CONTROL = new Set(["COMPLETED", "CLOSE", "INNER_EXCEPTION", "ERROR", "FAILED"])
@@ -537,6 +538,244 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
           () => terminalSeen ? finish() : fail(new ImaError("ima 回答在终帧前结束（上游连接被截断）", { kind: "shape" })),
           fail,
         )
+      },
+    }),
+    {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        "x-accel-buffering": "no",
+      },
+    },
+  )
+}
+
+/**
+ * 流式 + 拒答门。
+ *
+ * 上游内容安全层拒答时，通常是一句很短的「不能做/无法协助」，然后立刻 COMPLETED。
+ * 流式请求没法在发出去之后改口，所以这里先缓冲到 `gateChars` 字或终帧：
+ *
+ *   · 正常长回答：缓冲到阈值就立刻开始转发，之后逐帧透传（只有首段多等 1–2 秒）；
+ *   · 正常短回答：全部缓冲，终帧时判定不是拒答，原样发出去；
+ *   · 拒答：丢掉缓冲，用 `retry()` 提供的「去掉背景规则」的请求重问一次；
+ *     重问更好就用重问的，否则回落到原件 —— 上游原话绝不被吞掉。
+ *
+ * 没有拒答门时（gateChars<=0 或调用方不给 retry）行为与 streamOpenAI 等价。
+ */
+export function gatedOpenAI(res, modelId, { signal, idleMs, includeReasoning = false, gateChars = 600, retry, onEvent, onRetry } = {}) {
+  const id = chunkId()
+  const created = Math.floor(Date.now() / 1000)
+  const enc = new TextEncoder()
+  const gateLimit = Number.isFinite(Number(gateChars)) && Number(gateChars) > 0 ? Math.floor(Number(gateChars)) : 0
+  const live = { closed: false, controller: null, ctl: null }
+
+  const push = (obj) => {
+    if (live.closed) return false
+    try {
+      live.controller.enqueue(enc.encode("data: " + JSON.stringify(obj) + "\n\n"))
+      return true
+    } catch {
+      live.closed = true
+      return false
+    }
+  }
+  const chunk = (delta, finishReason = null, extra = {}) =>
+    push({
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model: modelId,
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+      ...extra,
+    })
+  const close = () => {
+    live.closed = true
+    try { live.controller.enqueue(enc.encode("data: [DONE]\n\n")) } catch {}
+    try { live.controller.close() } catch {}
+  }
+
+  return new Response(
+    new ReadableStream({
+      cancel(reason) {
+        live.closed = true
+        try { live.ctl?.abort(reason) } catch {}
+      },
+      start(controller) {
+        live.controller = controller
+        const run = async () => {
+          let sawText = false
+          let sawReasoning = false
+          let gated = gateLimit > 0
+          let crossed = false
+          let pending = []
+          let pendingChars = 0
+
+          const emit = (kind, value) => {
+            if (!value || live.closed) return
+            if (kind === "text") {
+              sawText = true
+              chunk({ content: value })
+            } else {
+              sawReasoning = true
+              chunk({ reasoning_content: value })
+            }
+          }
+          const openGate = () => {
+            if (!gated) return
+            gated = false
+            crossed = true
+            const buffered = pending
+            pending = []
+            pendingChars = 0
+            for (const item of buffered) emit(item.kind, item.value)
+          }
+          const deliver = (kind, value) => {
+            if (!value) return
+            if (!gated) return emit(kind, value)
+            pending.push({ kind, value })
+            pendingChars += value.length
+            if (pendingChars >= gateLimit) openGate()
+          }
+          const fail = (err) => {
+            if (live.closed) return
+            // 出错前把已经收到的正文先发出去：上游答了一半再报业务错（例如流中途
+            // 回 code 41）时，客户端要能保留这半句，而不是只看到一个空错误帧。
+            if (pending.length) {
+              const buffered = pending
+              pending = []
+              pendingChars = 0
+              gated = false
+              for (const item of buffered) emit(item.kind, item.value)
+            }
+            try { live.ctl?.abort() } catch {}
+            const code = Number(err?.code ?? 0) || 0
+            const hint = err?.auth
+              ? "（登录已失效，请重新登录）"
+              : err?.busy
+                ? "（请求过于频繁，触发限流；稍等几秒重试即可）"
+                : err?.copilotDenied
+                  ? COPILOT_DENIED_HINT
+                  : ""
+            const payload = errorPayload({
+              status: Number(err?.status) || 0,
+              message: `${String(err?.message ?? err)}${hint}`,
+              code,
+              pluginCode: err?.busy ? "IMA_RATE_LIMITED" : err?.copilotDenied ? "IMA_COPILOT_DENIED" : undefined,
+              stage: err?.stage,
+              retryable: err?.retryable === true,
+            })
+            push({ error: { ...payload.error, ...(err?.auth ? { signIn: "expired" } : {}) } })
+            try { onEvent?.({ outcome: "error", reason: eventReason(err), status: Number(err?.status) || 0, ok: false }) } catch {}
+            close()
+          }
+          const finish = () => {
+            if (live.closed) return
+            try { live.ctl?.abort() } catch {}
+            if (!sawText && !sawReasoning) return fail(new ImaError("ima 没有返回任何内容", { kind: "shape" }))
+            chunk({}, "stop", { usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } })
+            try { onEvent?.({ outcome: "completed", finish: "stop", ok: true }) } catch {}
+            close()
+          }
+          const pump = async (response) => {
+            const ctl = new AbortController()
+            live.ctl = ctl
+            const onHostAbort = () => { try { ctl.abort() } catch {} }
+            if (signal) {
+              if (signal.aborted) ctl.abort()
+              else signal.addEventListener("abort", onHostAbort, { once: true })
+            }
+            let terminalSeen = false
+            let failure = null
+            let text = ""
+            let thinking = ""
+            try {
+              await readImaStream(response, (name, raw, doc) => {
+                if (failure) return
+                const bad = eventError(name, raw, doc)
+                if (bad) {
+                  failure = bad
+                  try { ctl.abort() } catch {}
+                  return
+                }
+                if (name === "COMPLETED" || name === "CLOSE") {
+                  terminalSeen = true
+                  try { ctl.abort() } catch {}
+                  return
+                }
+                if (name === "THINKING" || name === "STRUCTURED_BLOCK") {
+                  const t = eventThinking(raw, doc)
+                  if (t) {
+                    thinking += t
+                    if (includeReasoning) deliver("reasoning", t)
+                  }
+                }
+                if (name === "MESSAGE" || name === "STRUCTURED_BLOCK" || (!CONTROL.has(name) && !IGNORED.has(name))) {
+                  const t = eventText(raw, doc)
+                  if (t) {
+                    text += t
+                    deliver("text", t)
+                  }
+                }
+              }, { signal: ctl.signal, idleMs })
+            } catch (e) {
+              if (!terminalSeen && !failure) failure = e
+            } finally {
+              if (signal) signal.removeEventListener?.("abort", onHostAbort)
+            }
+            return { terminalSeen, failure, text, thinking }
+          }
+
+          chunk({ role: "assistant" })
+          let out = await pump(res)
+          if (
+            !out.failure && gated && !crossed && typeof retry === "function" && !signal?.aborted &&
+            looksLikeRefusal(out.text + out.thinking)
+          ) {
+            const saved = { pending, pendingChars, sawText, sawReasoning }
+            pending = []
+            pendingChars = 0
+            sawText = false
+            sawReasoning = false
+            let alt = null
+            try { onRetry?.({ reason: "refusal", chars: out.text.length }) } catch {}
+            try {
+              alt = await retry()
+            } catch {
+              alt = null
+            }
+            if (alt) {
+              const second = await pump(alt)
+              if (!second.failure && second.terminalSeen && (crossed || !looksLikeRefusal(second.text + second.thinking)) && (second.text || second.thinking)) {
+                out = second
+              } else if (!crossed) {
+                pending = saved.pending
+                pendingChars = saved.pendingChars
+                sawText = saved.sawText
+                sawReasoning = saved.sawReasoning
+              }
+            } else if (!crossed) {
+              pending = saved.pending
+              pendingChars = saved.pendingChars
+              sawText = saved.sawText
+              sawReasoning = saved.sawReasoning
+            }
+          }
+          if (out.failure) return fail(out.failure)
+          if (!out.terminalSeen) return fail(new ImaError("ima 回答在终帧前结束（上游连接被截断）", { kind: "shape" }))
+          // 最终答案仍是拒答时留一行 SSE 注释：宿主/日志能区分「上游内容层拒答」和
+          // 「插件坏了」。注释帧按 SSE 规范必须被所有解析器忽略，不影响正文。
+          if (looksLikeRefusal(out.text)) {
+            try { live.controller.enqueue(enc.encode(": ima-upstream-refusal\n\n")) } catch {}
+            try { onEvent?.({ outcome: "refused", reason: "refusal", ok: true }) } catch {}
+          }
+          openGate()
+          finish()
+        }
+        run().catch((e) => {
+          try { live.closed = true } catch {}
+          try { live.controller.error(e) } catch {}
+        })
       },
     }),
     {

@@ -2,7 +2,7 @@
 // Framing is loss-reducible encoding, not an authorization or semantic boundary.
 // The host alone decides what is exposed, approved and executed.
 
-import { partText, stripContextBlocks, extractContextBlocks } from "./chat.mjs"
+import { partText, taskText, stripContextBlocks, extractContextBlocks } from "./chat.mjs"
 
 export const PROJECTION_LIMITS = Object.freeze({
   maxQuestionChars: 32000,
@@ -50,7 +50,10 @@ function roleCounts(messages) {
   return out
 }
 function taskOf(m) {
-  return stripContextBlocks(partText(m?.content)).trim()
+  // 与 chat.mjs 的权威实现同一口径：除了 <system-reminder> 这类块标记，还要认
+  // 「Current runtime context. / The following workspace instructions…」这种
+  // 生成型上下文消息，否则运行时上下文会被当成用户任务顶替真正的问题。
+  return taskText(m).trim()
 }
 function resultRaw(m) {
   const content = m?.content

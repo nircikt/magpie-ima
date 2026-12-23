@@ -238,6 +238,9 @@ export function openBrowser(url) {
           ? ["open", [url]]
           : ["xdg-open", [url]]
     const child = spawn(cmd[0], cmd[1], { detached: true, stdio: "ignore", windowsHide: true })
+    // spawn 找不到可执行文件时不同步抛错，而是在下一 tick 发 'error' 事件；
+    // 没有监听器就是 Unhandled 'error'，直接把宿主进程带走。
+    child.on("error", () => {})
     child.unref()
     return true
   } catch {
@@ -269,8 +272,25 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
   }
   let ready = fetchQr(state)
 
-  const server = createServer(async (req, res) => {
-    const u = new URL(req.url, "http://127.0.0.1")
+  const server = createServer((req, res) => {
+    // 监听器里任何一个未捕获异常都会终止整个 magpie 宿主（所有 provider 一起断），
+    // 所以这里必须自己兜住：畸形请求目标、上游异常、写回失败都不许冒出去。
+    handle(req, res).catch(() => {
+      try {
+        if (!res.headersSent) res.writeHead(400, { "content-type": "text/plain; charset=utf-8" })
+        res.end("bad request")
+      } catch {}
+    })
+  })
+  const handle = async (req, res) => {
+    let u
+    try {
+      // absolute-form 请求目标（`GET http://[::1 HTTP/1.1`）会让 new URL 抛错。
+      u = new URL(String(req.url ?? "/"), "http://127.0.0.1")
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" })
+      return res.end("bad request")
+    }
     const host = String(req.headers.host ?? "").toLowerCase()
     const s = sessions.get(u.searchParams.get("sid") || "")
     res.setHeader("cache-control", "no-store")
@@ -324,7 +344,7 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
     }
     res.writeHead(404)
     res.end()
-  })
+  }
 
   let actualPort = 0
   for (const p of [port, 0]) {
@@ -350,8 +370,15 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
   // 新二维码再也没人轮询。每轮退避，避免上游秒回 402/网络失败时打成请求洪水。
   let stopped = false
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  // 宿主不一定会调 close()（登录 UI 被替换、authorize 被连点）：状态机自己也要有
+  // 绝对期限，否则 loop 的定时器一直 ref 着，进程永远不退、端口一直占着。
+  const deadline = Date.now() + timeoutMs + 30_000
   const loop = (async () => {
     while (!stopped) {
+      if (Date.now() > deadline) {
+        try { close() } catch {}
+        return
+      }
       const s = sessions.get(sid)
       if (!s || s.result) return
       if (s.phase === "cancelled") return
@@ -404,6 +431,8 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
     try {
       server.close()
     } catch {}
+    // keep-alive 连接会把事件循环钉住，主动断掉。
+    try { server.closeAllConnections?.() } catch {}
     sessions.delete(sid)
   }
 
@@ -418,6 +447,8 @@ export async function startQrLogin({ port = QR_PORT, timeoutMs = QR_TTL_MS + 60_
       // 宿主 callback 若在这里就返回失败，finally 会 close 掉会话，换码变成死路。
       await new Promise((r) => setTimeout(r, 700))
     }
+    // 超时即自清理：不留端口、不留持有 token 的会话状态。
+    close()
     return { ok: false, error: "扫码超时，请重新点登录" }
   }
 

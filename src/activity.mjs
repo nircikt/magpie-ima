@@ -53,13 +53,20 @@ const { cache, balanceCache, historyCache, balanceInflight, historyInflight, act
 // 否则鉴权失败被缓存掩盖。账号身份前缀用于按账号整体失效。
 const uidOf = (account) => accountIdentity(account)
 const keyOf = (account) => accountCacheKey(account)
-// 跨热重载缓存有界化：按插入序淘汰最旧，防多账号长期运行单调增长。
+// 跨热重载缓存有界化：命中时先删再插，退化成真 LRU —— 纯 FIFO 会把刚刷新过的
+// 热账号先淘汰掉（Map.set 不改已有键的顺序），冷账号反而留着。
 const cap = (map, max = 64) => {
   while (map.size > max) {
     const k = map.keys().next().value
     if (k === undefined) break
     map.delete(k)
   }
+}
+const touch = (map, key, value) => {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  cap(map)
+  return value
 }
 const BALANCE_TTL_MS = 60_000
 const BALANCE_FAIL_TTL_MS = 5_000
@@ -79,7 +86,7 @@ export async function readBalance(account, { fetchImpl, now = Date.now(), signal
   const job = (async () => {
     try {
       // 共享 inflight 不继承首个调用方的取消，避免一个面板取消毒化其它读取。
-      const value = await readBalanceUncached(account, { fetchImpl })
+      const value = await readBalanceUncached(account, { fetchImpl, signal })
       balanceCache.set(key, { at: Date.now(), failed: false, value })
       cap(balanceCache)
       return value
@@ -185,10 +192,15 @@ const rowSaysClaimed = (row) => {
  * 明确可领：未领，且 status === 3 或 button 是明确的待领/可领/去领/签到。
  * 缺 status 也缺文案、待解锁、已过期都不算可领。
  */
+// status 4 = 待解锁/未到（注释里一直这么写）。上游 UI 文案与 status 不必同步，
+// 只看按钮会把「没开的窗口」判成可领，然后对非幂等写端点发一次注定失败的请求。
+const LOCKED_DAY_STATUS = new Set([4])
 export const isClaimableDay = (row) => {
   if (!row || rowSaysClaimed(row)) return false
+  if (LOCKED_DAY_STATUS.has(row?.status)) return false
   const button = String(row?.button ?? "")
-  return row?.status === 3 || /待领|可领|去领/.test(button) || (/签到/.test(button) && !/解锁/.test(button))
+  if (/解锁|未开始|已结束|已过期/.test(button)) return false
+  return row?.status === 3 || /待领|可领|去领|签到/.test(button)
 }
 
 /** 信封顶层/嵌套 data 里若显式给出「今日已领」布尔值，只认 === true。 */
@@ -235,14 +247,16 @@ export async function readActivity(account, { now = Date.now(), fetchImpl, signa
   const key = keyOf(account)
   const hit = cache.get(key)
   const ttl = hit?.value?.ok === false ? ACTIVITY_FAIL_TTL_MS : ACTIVITY_TTL_MS
-  if (!force && hit && now - hit.at < ttl) return hit.value
+  // 缓存必须带日期：跨零点后 5 分钟 TTL 里，昨天的「今日已领」会被当成今天的。
+  const day = beijingDay(now)
+  if (!force && hit && hit.day === day && now - hit.at < ttl) return hit.value
   const flying = activityInflight.get(key)
   if (flying) return flying
 
   const job = (async () => {
     let value
     try {
-      const env = await postJson(EP.activityInfo, {}, account, { timeout: 15_000, fetchImpl })
+      const env = await postJson(EP.activityInfo, {}, account, { timeout: 15_000, fetchImpl, signal })
       const known = [
         env?.infos, env?.activities, env?.days, env?.list,
         env?.data?.infos, env?.data?.activities, env?.data?.days, env?.data?.list,
@@ -284,8 +298,7 @@ export async function readActivity(account, { now = Date.now(), fetchImpl, signa
         error: redactError(e, 160),
       }
     }
-    cache.set(key, { at: Date.now(), value })
-    cap(cache)
+    touch(cache, key, { at: Date.now(), day, value })
     return value
   })()
   activityInflight.set(key, job)
@@ -312,7 +325,7 @@ export async function readHistory(account, { tab = 2, pageSize = HISTORY_MAX_PAG
   if (flying) return flying
   const job = (async () => {
     try {
-      const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout, fetchImpl })
+      const env = await postJson(EP.history, { tab, page_size: Math.min(pageSize, HISTORY_MAX_PAGE_SIZE) }, account, { timeout, fetchImpl, signal })
       const rows = [env?.records, env?.data?.records, env?.list, env?.data?.list].find(Array.isArray)
       if (!rows) throw new ImaError("ima 的流水响应没有 records 数组", { kind: "shape" })
       const value = rows
@@ -381,7 +394,10 @@ export function todayGrants(rows, now = Date.now()) {
 }
 
 export const dailyGrants = (grants) => grants.filter((g) => /每日登录|每日福利|签到|登录福利/.test(g.title))
-export const activityGrants = (grants) => grants.filter((g) => /活动|任务|奖励|福利/.test(g.title) && !/每日登录|签到/.test(g.title))
+// 每日福利/每日登录福利 必须排除：dailyGrants 已经把这笔算进「每日福利」窗口，
+// 这里再算一次就会在同一张卡片上把同一笔算力显示成两个数（+50 与 +70 矛盾）。
+export const activityGrants = (grants) =>
+  grants.filter((g) => /活动|任务|奖励|福利/.test(g.title) && !/每日登录|每日福利|登录福利|签到/.test(g.title))
 
 /** 「今日已签到/已领取」文案判据：带失败/无法等否定词时不能算已领。 */
 export function isAlreadyMessage(text) {

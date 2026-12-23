@@ -47,6 +47,18 @@ Plugin options are magpie 0.1.6649 provider switches: on uses the declared defau
 | `minSendIntervalMs` | `1500` | Minimum interval between sends for the same account. |
 | `busyRetries` | `2` | Bounded retries when upstream reports busy. |
 | `busyRetryWaitMs` | `4000` | Wait between busy retries. |
+| `instructionMode` | `filtered` | How client instructions reach upstream: `filtered` drops authorization-style directive lines, `full` keeps them verbatim, `off` sends none. |
+| `instructionChars` | `4000` | Character budget for the instruction block (`0` = unlimited). |
+| `contextChars` | `2000` | Character budget for the client context excerpt (`0` = unlimited). |
+| `refusalRetry` | on | When an answer looks like an upstream content-layer refusal, retry once without the background rules (free models only). |
+| `refusalRetryCopilot` | off | Also retry Copilot models (charges the multiplier twice). |
+| `refusalGateChars` | `600` | Streaming refusal gate buffer in characters (`0` disables it; faster first token, no refusal fallback). |
+
+## Upstream refusals and "persona-only" answers
+
+ima exposes a single `question` string and no system role, so client rules, context, history and the current question all travel in that one field — and that field is exactly what the upstream content layer judges. Measured on 2026-12-24: policy-style text alone does not get a neutral question refused (the model pushes back on the framing, then answers), while a sensitive task is refused with or without it; all eight free models refused the same task. Refusals are therefore driven by the task text, with rules acting as an amplifier.
+
+What this plugin does about it: sends rules as labelled background and drops authorization-style directive lines by default, budgets each section and states what was omitted, keeps the current question last with an explicit label, and — when an answer looks like a refusal — retries once without the background rules (streaming uses a bounded gate). It never rewrites the task, never fabricates an "authorized/sandbox" claim, and never reports a refusal as a login failure. Details and reproduction commands: `docs/refusal.md`.
 
 ### Host tool-envelope compatibility protocol
 

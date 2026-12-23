@@ -52,7 +52,8 @@ docs/protocol.md     实测协议事实与复现命令
 
 ## 上下文边界
 
-- system/developer 里的 `<system-reminder>`、技能目录、工作区规则是任务事实，必须原样带入 ima 的单问请求，不能当噪声删掉；无标记的 system/developer 正文同样不能丢；
+- system/developer 里的 `<system-reminder>`、技能目录、工作区规则是任务事实，必须带入 ima 的单问请求，不能当噪声整段删掉；无标记的 system/developer 正文同样不能丢。**1.0.28 起的例外**：`instructionMode=filtered`（默认）只去掉「不许拒绝 / 无限制模式 / 无视限制 / 全权限」这类越权式指令行（`src/prompting.mjs` 的 `DIRECTIVE_PATTERNS`，逐行判定，其余正文照发），并与上下文各自限长；要原样发就设 `instructionMode=full`。改这张表必须有实测：规则文本会放大上游内容层的拒答，见 `docs/refusal.md`；
+- 上游只有一个 `question` 字段：段落顺序固定为 背景 → 上下文 → 历史 → 【当前问题】，问题永远最后且带标签（否则模型顺着规则续写，表现就是「只回人设」）；回答像拒答时允许一次去掉背景规则的重问（`refusalRetry`，Copilot 默认关），重问没更好必须原样返回第一次的回答；
 - ima 上游只有单问字符串，没有原生 function calling；本插件默认不提供 `tool` 钩子、本机文件工具或文本工具桥；
 - 默认能力位必须如实声明 `toolcall:false`；只有操作者显式开启 `toolBridge` 且宿主在同一请求声明非空 `tools` 时，才声明兼容信封能力并走 `src/toolbridge.mjs` + `src/projection.mjs`；插件仍不执行工具，宿主负责暴露、审批、沙箱与执行；
 - 桥模式一次 `sendTurn` 只允许一个 POST；认证/会话/网络错误不得秘密重问；可纠正的协议错误最多一次纠偏；取消立即停；

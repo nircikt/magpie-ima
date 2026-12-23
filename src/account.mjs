@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { CLIENT_TYPE, CLIENT_VERSION, TOKEN_TTL_SECONDS } from "./constants.mjs"
-import { cookieField, defaultIua, numericLike } from "./http.mjs"
+import { cookieField, defaultIua, numericLike, withCookieField } from "./http.mjs"
 import { tokenDigest } from "./identity.mjs"
 
 const num = (v) => {
@@ -167,10 +167,11 @@ export function accountOf(auth) {
   if (access.startsWith("{")) {
     try {
       const j = JSON.parse(access)
-      const direct = normalize({ ...j, expires: j.expires ?? auth.expires, accountId: j.accountId ?? auth.accountId })
-      if (direct) return direct
+      // 解析成功就以记录为准：哪怕是坏记录（没有 token）也返回 null，绝不把整段
+      // JSON 当 bearer token 发上游 —— 那会被判 41/401，用户以为掉线。
+      return normalize({ ...j, expires: j.expires ?? auth.expires, accountId: j.accountId ?? auth.accountId })
     } catch {
-      /* 落到裸 token */
+      /* 不是合法 JSON，才会落到下面的裸 token 分支 */
     }
   }
   if (access) {
@@ -200,9 +201,13 @@ export function applyTokens(account, { access, refresh, expires }) {
     expires: num(expires) || account.expires,
   }
   if (next.cookie) {
-    next.cookie = next.cookie
-      .replace(/IMA-TOKEN=[^;]*/i, `IMA-TOKEN=${next.access}`)
-      .replace(/IMA-REFRESH-TOKEN=[^;]*/i, `IMA-REFRESH-TOKEN=${next.refresh}`)
+    // 用函数式字段替换：字符串 replace 会把 `$&`/`$'` 当模式展开，且字段缺失时
+    // 什么也不做（新票进不去旧 cookie），withCookieField 两件事都处理了。
+    next.cookie = withCookieField(
+      withCookieField(String(next.cookie ?? ""), "IMA-TOKEN", next.access),
+      "IMA-REFRESH-TOKEN",
+      next.refresh,
+    )
   }
   return next
 }
