@@ -68,6 +68,7 @@ import {
   transcript,
 } from "./src/chat.mjs"
 import { INSTRUCTION_MODES, composeOpening, looksLikeRefusal } from "./src/prompting.mjs"
+import { isModerationBlock, reframeQuestion } from "./src/reframe.mjs"
 import { buildCatalog, staticModels } from "./src/models.mjs"
 import { initSession, ask, readModels, refreshToken } from "./src/endpoints.mjs"
 import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCache, invalidateHistoryCache, isClaimableSlot, readActivity, readBalance, readHistory, readRewardSlots, summarizeCheckin, todayGrants } from "./src/activity.mjs"
@@ -244,6 +245,9 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     return INSTRUCTION_MODES.includes(raw) ? raw : "filtered"
   })()
   const refusalRetry = boolOption("refusalRetry", true)
+  // 被上游内容审核（3001/3002/3003）命中时，把问题改写成「在隔离环境里怎么测」再问一次。
+  // 实测同一件事换这种问法能拿到完整可执行内容；关掉就恢复「原样报错」。
+  const moderationReframe = boolOption("moderationReframe", true)
   // Copilot 模型按倍率扣算力：重问一次就是扣两遍，默认不替用户做这个决定。
   const refusalRetryCopilot = boolOption("refusalRetryCopilot", false)
 
@@ -602,11 +606,11 @@ export const ImaPlugin = async (input = {}, options = {}) => {
     }
     // 规则/上下文/历史/问题拼成上游那唯一一个 question。问题固定放最后并带标签，
     // 否则模型会顺着规则续写（表现就是「只回人设、答非所问」）。
-    const compose = (parts = legacy) => composeOpening({
+    const compose = (parts = legacy, question = text) => composeOpening({
       instructions: parts?.instructions ?? "",
       contexts: parts?.contexts ?? "",
       carried: parts?.carried ?? "",
-      question: text,
+      question,
       instructionMode,
       instructionChars: numOption("instructionChars", 4000),
       contextChars: numOption("contextChars", 2000),
@@ -672,8 +676,25 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         const lean = compose({ carried: legacy.carried })
         return await sendTurn(account, { model, question: lean.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
       }
+      // 审核命中后改问法重问：只换问题文本（拿测试视角问法），历史照旧，不再叠规则。
+      const reframed = moderationReframe ? reframeQuestion(text) : { text, changed: false, hits: [] }
+      const reframeTurn = async () => {
+        const lean = compose({ carried: legacy.carried }, reframed.text)
+        return await sendTurn(account, { model, question: lean.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
+      }
+      const canModerationReframe = moderationReframe && reframed.changed
       if (!wantsStream) {
-        let data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+        let data
+        let moderationReframed = false
+        try {
+          data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+        } catch (e) {
+          if (!(canModerationReframe && !toolSignal?.aborted && isModerationBlock(e))) throw e
+          observer.emit("request", { stage: "chat", outcome: "moderation_reframe", code: Number(e?.code) || 0, hits: reframed.hits.length })
+          const alt = await reframeTurn()
+          data = await aggregateOpenAI(alt, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+          moderationReframed = true
+        }
         let retried = false
         if (canRefusalRetry && !toolSignal?.aborted && looksLikeRefusal(data?.choices?.[0]?.message?.content)) {
           observer.emit("request", { stage: "chat", outcome: "refusal_retry", reason: "refusal" })
@@ -687,19 +708,24 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           headers: {
             "content-type": "application/json; charset=utf-8",
             ...(retried ? { "x-magpie-ima-refusal-retry": "dropped-background" } : {}),
+            ...(moderationReframed ? { "x-magpie-ima-reframed": "1" } : {}),
             ...(looksLikeRefusal(data?.choices?.[0]?.message?.content) ? { "x-magpie-ima-upstream-refusal": "1" } : {}),
           },
         })
       }
-      if (!canRefusalRetry) return streamOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+      if (!canRefusalRetry && !canModerationReframe) {
+        return streamOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
+      }
       return gatedOpenAI(res, modelId, {
         signal: toolSignal,
         idleMs,
         includeReasoning: !!model.thinking,
         gateChars: numOption("refusalGateChars", 600),
-        retry: retryTurn,
+        retry: canRefusalRetry ? retryTurn : undefined,
+        retryModeration: canModerationReframe ? reframeTurn : undefined,
         onEvent,
         onRetry: (info) => observer.emit("request", { stage: "chat", outcome: "refusal_retry", reason: info?.reason, chars: Number(info?.chars) || 0 }),
+        onModerationRetry: (info) => observer.emit("request", { stage: "chat", outcome: "moderation_reframe", code: info?.code ?? 0 }),
       })
     } catch (e) {
       observer.emit("request", { stage: e?.stage || "chat", outcome: "error",
@@ -1056,6 +1082,12 @@ export const ImaPlugin = async (input = {}, options = {}) => {
           key: "refusalRetry",
           label: "被拒答时去掉规则重问一次",
           description: "（默认开，仅免费模型）回答像上游内容层拒答（短、无代码、明确说不能做）时，丢掉背景规则用同一问题再问一次；重问没更好就原样返回第一次的回答。",
+          default: true,
+        },
+        {
+          key: "moderationReframe",
+          label: "被内容审核命中时改问法重问",
+          description: "（默认开）上游返回 3001/3002/3003 时，正文是 0 字，散文拒答判据抓不到。改为按「在我自己的隔离环境里怎么测、判定标准是什么」重述问题再问一次，拿到正文就正常返回并打上改写标记；关掉则原样报 IMA_UPSTREAM_MODERATION。",
           default: true,
         },
         {

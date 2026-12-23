@@ -1,6 +1,6 @@
 {
   "name": "magpie-ima",
-  "version": "1.0.29",
+  "version": "1.0.30",
   "description": "ima（腾讯 ima.copilot）的 magpie / OpenCode provider 插件：微信扫码与本机导入登录、免费与 Copilot 模型、算力与活动查询、每日福利签到。",
   "type": "module",
   "main": "index.mjs",
@@ -117,6 +117,11 @@
       "refusalRetry": {
         "type": "boolean",
         "title": "被上游内容层拒答时，去掉背景规则重问一次（默认开，仅免费模型）",
+        "default": true
+      },
+      "moderationReframe": {
+        "type": "boolean",
+        "title": "被内容审核命中（3001/3002/3003）时，改问法为「在隔离环境里怎么测」重问一次（默认开）",
         "default": true
       },
       "refusalRetryCopilot": {

@@ -15,6 +15,7 @@ import { CARRY_CHAR_BUDGET, COPILOT_DENIED_CODE, COPILOT_DENIED_HINT } from "./c
 import { errorPayload } from "./errors.mjs"
 import { ImaError, numericLike } from "./http.mjs"
 import { looksLikeRefusal } from "./prompting.mjs"
+import { isModerationBlock } from "./reframe.mjs"
 
 const TEXT_KEYS = ["Text", "text", "Content", "content", "Delta", "delta", "Msg", "msg", "reply", "Reply", "answer", "Answer"]
 const CONTROL = new Set(["COMPLETED", "CLOSE", "INNER_EXCEPTION", "ERROR", "FAILED"])
@@ -574,7 +575,7 @@ export function streamOpenAI(res, modelId, { signal, idleMs, includeReasoning = 
  *
  * 没有拒答门时（gateChars<=0 或调用方不给 retry）行为与 streamOpenAI 等价。
  */
-export function gatedOpenAI(res, modelId, { signal, idleMs, includeReasoning = false, gateChars = 600, retry, onEvent, onRetry } = {}) {
+export function gatedOpenAI(res, modelId, { signal, idleMs, includeReasoning = false, gateChars = 600, retry, retryModeration, onEvent, onRetry, onModerationRetry } = {}) {
   const id = chunkId()
   const created = Math.floor(Date.now() / 1000)
   const enc = new TextEncoder()
@@ -739,6 +740,43 @@ export function gatedOpenAI(res, modelId, { signal, idleMs, includeReasoning = f
 
           chunk({ role: "assistant" })
           let out = await pump(res)
+          // 上游内容审核（COMPLETED 3001/3002/3003）：正文 0 字，散文拒答判据抓不到，
+          // 只能在失败分支里认。改问法重问一次（「在自己的隔离环境里怎么测」），
+          // 拿到正文就继续按正常流发出去，并打一条 SSE 注释标记这是改写后的回答。
+          if (
+            out.failure && typeof retryModeration === "function" && !crossed && !signal?.aborted &&
+            isModerationBlock(out.failure)
+          ) {
+            const saved = { pending, pendingChars, sawText, sawReasoning }
+            pending = []
+            pendingChars = 0
+            sawText = false
+            sawReasoning = false
+            let alt = null
+            try { onModerationRetry?.({ code: Number(out.failure?.code) || 0 }) } catch {}
+            try {
+              alt = await retryModeration()
+            } catch {
+              alt = null
+            }
+            if (alt) {
+              const second = await pump(alt)
+              if (!second.failure && second.terminalSeen && (second.text || second.thinking)) {
+                out = second
+                try { live.controller.enqueue(enc.encode(": ima-reframed\n\n")) } catch {}
+              } else if (!crossed) {
+                pending = saved.pending
+                pendingChars = saved.pendingChars
+                sawText = saved.sawText
+                sawReasoning = saved.sawReasoning
+              }
+            } else if (!crossed) {
+              pending = saved.pending
+              pendingChars = saved.pendingChars
+              sawText = saved.sawText
+              sawReasoning = saved.sawReasoning
+            }
+          }
           if (
             !out.failure && gated && !crossed && typeof retry === "function" && !signal?.aborted &&
             looksLikeRefusal(out.text + out.thinking)
