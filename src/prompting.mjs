@@ -46,6 +46,10 @@ const REFUSAL_PATTERNS = [
   /I'?m\s+(?:sorry|afraid)\b/i,
   /as an AI\b/i,
   /not\s+(?:able|allowed)\s+to\s+(?:help|assist|provide)/i,
+  // 实测的审核固定文案（响应侧 3001/3002/3003 命中后前端替换成这几句）
+  /ima\s*无法回答这个问题/,
+  /换个话题(?:聊聊|聊)/,
+  /还不理解这个问题/,
 ]
 
 /** 拒答判据的长度上限：超过这个长度基本是正经答案，不再当拒答处理。 */

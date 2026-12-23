@@ -275,3 +275,26 @@ test("流式：refusalRetry 关掉后不重问（Copilot 省算力的同一开�
   assert.match(text, /不能做/)
   assert.equal(qaQuestions().length, 1)
 })
+
+// ⑦ 响应侧内容审核：3001/3002/3003 是「模型拒绝」而不是链路故障，且不可重试。
+test("审核码 3001：归类为 refused、不是登录失效、不可重试、单独 plugin_code", async () => {
+  const { eventError } = await import("../src/chat.mjs")
+  const { PLUGIN_CODES, pluginCodeFor } = await import("../src/errors.mjs")
+  for (const code of [3001, 3002, 3003]) {
+    const raw = `{"Code":${code},"Msg":"抱歉，ima无法回答这个问题，换个话题聊聊吧"}`
+    const err = eventError("COMPLETED", raw, JSON.parse(raw))
+    assert.ok(err, `${code} 必须被当成错误`)
+    assert.equal(err.kind, "refused")
+    assert.equal(err.refused, true)
+    assert.equal(err.auth, false, "审核拒绝不能触发重新登录")
+    assert.equal(err.retryable, false, "审核拒绝不能重试")
+    assert.match(err.message, /内容审核/)
+    assert.equal(pluginCodeFor(400, code, "", err.message), PLUGIN_CODES.IMA_UPSTREAM_MODERATION)
+  }
+})
+
+test("审核固定文案也进拒答判据", () => {
+  assert.equal(looksLikeRefusal("抱歉，ima无法回答这个问题，换个话题聊聊吧"), true)
+  assert.equal(looksLikeRefusal("ima还不理解这个问题，试试换个方式提问"), true)
+  assert.equal(looksLikeRefusal("HTTPS 握手的第一个步骤是 Client Hello，客户端发送支持的套件与随机数。"), false)
+})

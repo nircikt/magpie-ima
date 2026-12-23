@@ -70,6 +70,8 @@ ima 的问答接口只有一个 `question` 字符串，**没有 system 角色**�
 
 已知边界：如果任务文本本身就触发上游内容策略，插件侧的重问只会在「规则诱发的拒答」上有效；这种情况下换模型是唯一稳妥的杠杆，模型对照见 `docs/refusal.md`。历史被预算截断时模型确实会「不记得」，插件只保证把省略条数说出来，不会假装记得。
 
+响应侧审核（`COMPLETED` 里 3001 SecurityError / 3002 RedHeader / 3003 HitBlacklist）单独归类：返回 `kind:"refused"` + `IMA_UPSTREAM_MODERATION`，说明「重试或换模型都不会改变结果」，不再伪装成上游 502，也不会为此多发一次 qa。实测旁路（`enable_enhancement`、`ext_info`、`robot_type` 12/14）全部无效，见 `docs/refusal.md` 实验三。
+
 ### 宿主工具信封兼容协议
 
 开启 `toolBridge` 后，只有宿主在同一 chat 请求里显式声明非空 `tools` 才会走桥；`tools` 缺省、为 `null` 或空数组时完全走旧文本路径。模型被要求以单个 `<ima-tool-call>{"calls":[{"name":"...","arguments":{...}}]}</ima-tool-call>` 信封请求工具；插件在聚合完整回答后才解码，校验名称、参数与 schema，再返回标准 OpenAI `tool_calls`（`finish_reason:"tool_calls"`）或普通文本终答。普通正文里出现信封示例不会执行；半截信封、未声明工具、参数违规最多触发一次纠偏重发，仍不合规则返回 `502 / IMA_TOOL_BRIDGE_INVALID`，绝不给部分调用。

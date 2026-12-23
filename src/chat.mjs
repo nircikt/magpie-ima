@@ -244,6 +244,17 @@ export function eventError(name, raw, pre) {
   }
   const code = parsedCode ?? 0
   const msg = String(doc.Msg || doc.msg || data?.Msg || data?.msg || "")
+  // 上游响应侧内容审核：COMPLETED 带 3001 SecurityError / 3002 RedHeader / 3003
+  // HitBlacklist，正文被清空并替换成固定文案（「ima无法回答这个问题」）。这既不是
+  // 登录问题也不是链路问题，重试与换模型都不会改变结果，必须如实单独归类。
+  if (code === 3001 || code === 3002 || code === 3003) {
+    const err = new ImaError(
+      `上游内容审核拒绝（code ${code}）：ima 拒绝回答这个问题，重试或换模型都不会改变结果${msg ? `；上游原话：${msg}` : ""}`,
+      { code, status: 400, kind: "refused" },
+    )
+    err.refused = true
+    return err
+  }
   if (doc.success === false || (isObject(doc.error) && !msg)) {
     const errText = typeof doc.error?.message === "string" ? doc.error.message.trim() : ""
     return new ImaError(msg || errText || describeCode(code), { code })

@@ -24,6 +24,7 @@ const CODE_NAMES = [
   "IMA_TOOL_DECLARATIONS_INVALID",
   "IMA_TOOL_BRIDGE_NO_NEW_INPUT",
   "IMA_TOOL_BRIDGE_INVALID",
+  "IMA_UPSTREAM_MODERATION",
 ]
 
 /**
@@ -65,6 +66,9 @@ export function pluginCodeFor(status, code, stage, message) {
   if (upstream === 41) return PLUGIN_CODES.IMA_AUTH_EXPIRED
   if (upstream === 3 || upstream === 429 || httpStatus === 429) return PLUGIN_CODES.IMA_RATE_LIMITED
   if (upstream === 300104) return PLUGIN_CODES.IMA_COPILOT_DENIED
+  // 响应侧内容审核（实测 COMPLETED 里的业务码）：3001 SecurityError、3002 RedHeader、
+  // 3003 HitBlacklist。正文被清空并替换成固定文案，重试与换模型都不会改变结果。
+  if (upstream === 3001 || upstream === 3002 || upstream === 3003) return PLUGIN_CODES.IMA_UPSTREAM_MODERATION
   if (upstream === 1002) return PLUGIN_CODES.IMA_CHECKIN_ALREADY
   if (upstream === 1005) return PLUGIN_CODES.IMA_CHECKIN_AMBIGUOUS
   if (upstream === 1411) return PLUGIN_CODES.IMA_MODEL_NOT_ALLOWED
