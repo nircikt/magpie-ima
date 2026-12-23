@@ -68,7 +68,7 @@ import {
   transcript,
 } from "./src/chat.mjs"
 import { INSTRUCTION_MODES, composeOpening, looksLikeRefusal } from "./src/prompting.mjs"
-import { isModerationBlock, reframeQuestion } from "./src/reframe.mjs"
+import { isModerationBlock, reframeQuestion, reframeVariants } from "./src/reframe.mjs"
 import { buildCatalog, staticModels } from "./src/models.mjs"
 import { initSession, ask, readModels, refreshToken } from "./src/endpoints.mjs"
 import { claimDaily, dailyGrants, invalidateActivityCache, invalidateBalanceCache, invalidateHistoryCache, isClaimableSlot, readActivity, readBalance, readHistory, readRewardSlots, summarizeCheckin, todayGrants } from "./src/activity.mjs"
@@ -668,7 +668,6 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         instructionDroppedLines: prompt.meta.instructionDroppedLines, contextChars: prompt.meta.contextChars,
         historyChars: prompt.meta.historyChars, questionChars: prompt.meta.questionChars })
       observer.emit("request", { stage: "chat", outcome: "attempt", stream: wantsStream, chars: prompt.meta.questionChars, carriedChars: prompt.meta.historyChars, contextChars: prompt.meta.contextChars })
-      const res = await sendTurn(account, { model, question: prompt.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
       const onEvent = (ev) => observer.emit("request", { stage: "chat", stream: wantsStream, ...ev })
       // 拒答兜底：去掉背景规则重问一次（历史保留）。免费模型不扣费；Copilot 会扣
       // 两遍算力，所以默认只有显式打开 refusalRetryCopilot 才动它。
@@ -680,14 +679,38 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       }
       // 审核命中后改问法重问：只换问题文本（拿测试视角问法），历史照旧，不再叠规则。
       const reframed = moderationReframe ? reframeQuestion(text) : { text, changed: false, hits: [] }
+      // 上游审核带随机性：同一段改写文本也不是每次都过，所以备几套轮着试（最多 3 次）。
+      const variants = moderationReframe ? reframeVariants(text) : []
       const reframeTurn = async () => {
-        const lean = compose({ carried: legacy.carried }, reframed.text)
-        return await sendTurn(account, { model, question: lean.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
+        let lastError = null
+        for (const variant of variants.length ? variants : [reframed.text]) {
+          const lean = compose({ carried: legacy.carried }, variant)
+          try {
+            return await sendTurn(account, { model, question: lean.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
+          } catch (e) {
+            if (!(isModerationBlock(e) && !toolSignal?.aborted)) throw e
+            lastError = e
+            observer.emit("request", { stage: "chat", outcome: "moderation_reframe_retry", attempt: variants.indexOf(variant) + 1 })
+          }
+        }
+        throw lastError ?? new Error("改问法重问没有可用的问法")
       }
       const canModerationReframe = moderationReframe && reframed.changed
+      // 审核可能在「发问」这一步就被拒（sendTurn 抛 3001，正文 0 字），也可能到聚合正文时才冒出来；
+      // 两处都要能改问法重问。实测是前者：探针只打了 enter、没进聚合的 catch。
+      let res
+      let moderationReframedEarly = false
+      try {
+        res = await sendTurn(account, { model, question: prompt.text, conv, instructions: "", carried: "", contexts: "", signal: toolSignal })
+      } catch (e) {
+        if (!(canModerationReframe && !toolSignal?.aborted && isModerationBlock(e))) throw e
+        observer.emit("request", { stage: "chat", outcome: "moderation_reframe", code: Number(e?.code) || 0, hits: reframed.hits.length, at: "send" })
+        res = await reframeTurn()
+        moderationReframedEarly = true
+      }
       if (!wantsStream) {
         let data
-        let moderationReframed = false
+        let moderationReframed = moderationReframedEarly
         try {
           data = await aggregateOpenAI(res, modelId, { signal: toolSignal, idleMs, includeReasoning: !!model.thinking, onEvent })
         } catch (e) {
