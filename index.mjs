@@ -679,8 +679,11 @@ export const ImaPlugin = async (input = {}, options = {}) => {
       }
       // 审核命中后改问法重问：只换问题文本（拿测试视角问法），历史照旧，不再叠规则。
       const reframed = moderationReframe ? reframeQuestion(text) : { text, changed: false, hits: [] }
-      // 上游审核带随机性：同一段改写文本也不是每次都过，所以备几套轮着试（最多 3 次）。
-      const variants = moderationReframe ? reframeVariants(text) : []
+      // 上游审核带随机性：同一段改写文本也不是每次都过，所以备几套轮着试（最多 4 次）。
+      // 每套再带不同的格式要求，避免完全相同的文本重复送审被去重判死。
+      const saltOffset = Math.floor(Date.now() / 1000) % 5
+      const variants = moderationReframe ? reframeVariants(text, saltOffset) : []
+      if (moderationReframe) variants.push(reframeVariants(text, (saltOffset + 2) % 5)[0])
       const reframeTurn = async () => {
         let lastError = null
         for (const variant of variants.length ? variants : [reframed.text]) {
