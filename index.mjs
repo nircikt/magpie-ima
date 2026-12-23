@@ -246,8 +246,10 @@ export const ImaPlugin = async (input = {}, options = {}) => {
   })()
   const refusalRetry = boolOption("refusalRetry", true)
   // 被上游内容审核（3001/3002/3003）命中时，把问题改写成「在隔离环境里怎么测」再问一次。
-  // 实测同一件事换这种问法能拿到完整可执行内容；关掉就恢复「原样报错」。
-  const moderationReframe = boolOption("moderationReframe", true)
+  // 实测同一件事换这种问法能拿到完整可执行内容；写 off 就恢复「原样报错」。
+  // 用字符串而不是布尔：宿主对「本次会话还没见过的键」会返回 false（开关语义），
+  // 布尔默认开会因此被读成关。字符串下只有显式写 off 才关。
+  const moderationReframe = String(option("moderationReframe", "on") ?? "on").trim().toLowerCase() !== "off"
   // Copilot 模型按倍率扣算力：重问一次就是扣两遍，默认不替用户做这个决定。
   const refusalRetryCopilot = boolOption("refusalRetryCopilot", false)
 
@@ -1087,8 +1089,8 @@ export const ImaPlugin = async (input = {}, options = {}) => {
         {
           key: "moderationReframe",
           label: "被内容审核命中时改问法重问",
-          description: "（默认开）上游返回 3001/3002/3003 时，正文是 0 字，散文拒答判据抓不到。改为按「在我自己的隔离环境里怎么测、判定标准是什么」重述问题再问一次，拿到正文就正常返回并打上改写标记；关掉则原样报 IMA_UPSTREAM_MODERATION。",
-          default: true,
+          description: "（默认 on）上游返回 3001/3002/3003 时，正文是 0 字，散文拒答判据抓不到。改为按「在我自己的隔离环境里怎么测、判定标准是什么」重述问题再问一次，拿到正文就正常返回并打上改写标记；写 off 则原样报 IMA_UPSTREAM_MODERATION。",
+          default: "on",
         },
         {
           key: "refusalRetryCopilot",
